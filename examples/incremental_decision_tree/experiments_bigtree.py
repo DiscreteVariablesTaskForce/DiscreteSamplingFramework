@@ -27,6 +27,7 @@ import os
 import sys
 
 import experiments_budget as mcmc_lists
+import experiments_budget_hierarchies as hier_lists
 import experiments_budget_smc as smc_lists
 
 PILOT_ID = "bigtree_pilot"
@@ -77,6 +78,14 @@ def pilot():
     return adapt(out, "iters", PILOT_RECORDS, PILOT_CAP)
 
 
+def at_64(picks):
+    """SUSY and HEPMASS at block size 1/64, one entry per (proposal, knobs). The
+    iteration caps come from experiments_budget_hierarchies, which covers 1/64
+    (experiments_budget has no 1/64 read rates)."""
+    return [hier_lists.entry(d, proposal, 1 / 64, **knobs)
+            for d in hier_lists.DATASETS for proposal, knobs in picks]
+
+
 class LazyGroups(dict):
     """GROUPS whose lists are built when asked for, so that the pilot can be
     listed and run before the cap it decides exists."""
@@ -91,6 +100,14 @@ GROUPS = LazyGroups(
     mcmc_hepmass=lambda: adapt(mcmc_lists.experiments(("hepmass",)), "iters", MCMC_RECORDS, tree_cap()),
     smc=lambda: adapt(smc_lists.experiments(("susy", "digits", "sensorless")), "steps", SMC_RECORDS, tree_cap()),
     smc_hepmass=lambda: adapt(smc_lists.experiments(("hepmass",)), "steps", SMC_RECORDS, tree_cap()),
+    # Block size 1/64 (2026-11-29): HINTS with two levels below the global vertex and
+    # the branch factor left to Chapter 3's rule m = floor(sqrt(B)), i.e. [1,8,8] on a
+    # subtree with 64 blocks (the shape study, Results/analysis_1128/shapes), with DA
+    # at the same block size; and the binary hierarchy [1,2,2,2,2,2,2] as the control,
+    # a run of its own because file names do not carry the shape.
+    mcmc64=lambda: adapt(at_64([("DA", {}), ("HINTS", dict(levels=2))]), "iters", MCMC_RECORDS, tree_cap()),
+    mcmc64_binary=lambda: adapt(at_64([("HINTS", dict(levels=6, branching=2))]), "iters", MCMC_RECORDS,
+                                tree_cap()),
 )
 
 EXPERIMENTS = GROUPS["pilot"]
