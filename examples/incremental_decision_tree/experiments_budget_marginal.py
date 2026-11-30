@@ -22,6 +22,17 @@ One group per run (the file names do not carry the split proposal):
         CORES=16 TIME=24:00:00 EVAL_CORES=32 slurm/submit.sh
     RUN_ID=ch4_smc_budget_marginal_hepmass EXPERIMENTS="$E::smc_hepmass" \\
         PREP_CORES=4 CORES=32 TIME=24:00:00 EVAL_CORES=32 EVAL_TIME=24:00:00 slurm/submit.sh
+
+The HINTS chains again (2026-12-01), after the fix to the proposal's density when
+its subset has no candidate gap (moves._lq_xbart), which HINTS unit vertices met on
+small nodes. MH, DA and Flat HINTS were unaffected and are not rerun: analyse them
+from ch3_budget_marginal[_hepmass] with HINTS from these runs (same seeds, so the
+chains still pair start for start):
+
+    RUN_ID=ch3_budget_marginal_fix EXPERIMENTS="$E::mcmc_hints" \\
+        SPLIT=4 CORES=16 TIME=12:00:00 EVAL_CORES=64 EVAL_TIME=24:00:00 slurm/submit.sh
+    RUN_ID=ch3_budget_marginal_hepmass_fix EXPERIMENTS="$E::mcmc_hepmass_hints" \\
+        PREP_CORES=4 SPLIT=4 CORES=16 TIME=24:00:00 EVAL_CORES=64 EVAL_TIME=24:00:00 slurm/submit.sh
 """
 import experiments_budget as mcmc_lists
 import experiments_budget_smc as smc_lists
@@ -49,5 +60,7 @@ GROUPS = {
     "smc": marginal(smc_lists.experiments(("susy", "digits", "sensorless")), "steps"),
     "smc_hepmass": marginal(smc_lists.experiments(("hepmass",)), "steps"),
 }
+GROUPS["mcmc_hints"] = [e for e in GROUPS["mcmc"] if e["proposals"] == ["HINTS"]]
+GROUPS["mcmc_hepmass_hints"] = [e for e in GROUPS["mcmc_hepmass"] if e["proposals"] == ["HINTS"]]
 
 EXPERIMENTS = GROUPS["mcmc"]
