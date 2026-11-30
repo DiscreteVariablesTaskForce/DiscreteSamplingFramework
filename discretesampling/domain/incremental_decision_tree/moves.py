@@ -736,9 +736,12 @@ def _xbart_splits(problem, rows):
 
 def _lq_xbart(problem, cands, feat, thr):
     """log q(feat, thr): the XBART part (the gap holding thr, if any) mixed with
-    informed_eps of the uniform feature and base threshold proposal."""
+    informed_eps of the uniform feature and base threshold proposal. With no
+    candidate gaps (fewer than two distinct rows, e.g. a HINTS unit block holding
+    one row of the node) _draw_xbart always draws uniformly, so the density is
+    then the uniform one in full, not informed_eps of it."""
     feats, lo, hi, score, log_z = cands
-    eps = problem.informed_eps
+    eps = problem.informed_eps if len(feats) else 1.0
     base = eps * exp(problem.lp_feats + problem.lp_thr_proposal(feat, thr))
     hit = np.flatnonzero((feats == feat) & (lo <= thr) & (thr < hi))
     part = 0.0

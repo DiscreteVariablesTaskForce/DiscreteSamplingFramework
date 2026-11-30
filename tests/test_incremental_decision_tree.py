@@ -1928,6 +1928,45 @@ def test_marginal_split_proposal_matches_the_exact_posterior(name):
         f"{estimates.mean():.4f} vs {exact:.4f} ({diff / max(se, 1e-12):+.1f} sigma)")
 
 
+@pytest.mark.parametrize("name", ["MH", "HINTS"])
+def test_marginal_split_proposal_without_candidate_gaps_matches_the_exact_posterior(name):
+    """
+    When the rows S is drawn from hold fewer than two distinct rows there is no
+    candidate gap, so the marginal-likelihood split proposal is the uniform one
+    with probability 1, and its density must say so. MH with a one-row S, and
+    HINTS with unit blocks of one row (every unit vertex's S is then 64 copies of
+    that row), meet that case on every grow and prune. Reporting informed_eps
+    times the uniform density there scaled the split's odds by 1 / informed_eps
+    (P(0 nodes) 0.21 against 0.51 for MH, 0.18 against 0.48 for HINTS).
+    """
+    if name == "MH":
+        problem = make_problem(n=60, d=2, seed=0, lam=1.0, min_samples_leaf=0, max_tree_size=1,
+                               threshold_proposal="data", split_proposal="marginal", informed_rows=1)
+        problem.y = np.random.default_rng(0).integers(0, 2, size=problem.n_rows).astype(np.int64)
+    else:
+        problem = make_problem(n=12, d=2, seed=0, lam=1.0, min_samples_leaf=0, max_tree_size=1,
+                               threshold_proposal="data", split_proposal="marginal")
+        problem.y = np.array([0, 1] * 6, dtype=np.int64)
+    problem._root_counts = None
+    target = idt.IncrementalTreeTarget(problem)
+    init = idt.IncrementalTreeInitialProposal(problem, n_nodes=0)
+    exact = exact_p_stump(problem, target)
+    make = {"MH": lambda: idt.IncrementalTreeProposal(),
+            "HINTS": lambda: idt.HINTSProposal(target, ss_prop=1 / 12, min_data=1, levels=1,
+                                               fused_buckets=True)}[name]
+    estimates = []
+    for seed in range(8):
+        chain = DiscreteVariableMCMC(idt.IncrementalTree, target, init, proposal=make()
+                                     ).sample(20_000, seed=seed, verbose=False, keep_samples=True)[2_000:]
+        estimates.append(float(np.mean(idt.tree_sizes(chain) == 0)))
+    estimates = np.array(estimates)
+    se = estimates.std(ddof=1) / np.sqrt(len(estimates))
+    diff = estimates.mean() - exact
+    assert abs(diff) < 4.0 * se + 0.003, (
+        f"{name} with marginal-likelihood splits and no candidate gaps disagrees with the exact "
+        f"posterior on P(0 nodes): {estimates.mean():.4f} vs {exact:.4f} ({diff / max(se, 1e-12):+.1f} sigma)")
+
+
 @pytest.mark.parametrize("name", ["MH", "DA", "HINTS"])
 def test_node_threshold_proposal_matches_the_exact_posterior(name):
     """Chipman et al.'s node split values (with a small uniform share) change only
