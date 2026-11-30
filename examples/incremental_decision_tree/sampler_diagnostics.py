@@ -531,6 +531,19 @@ def run_mcmc(cfg):
     return out
 
 
+def smc_seed(cfg):
+    """
+    The seed handed to DiscreteVariableSMC.sample for this run. That seeds particle
+    i with RNG(seed + 1 + i) and resampling with RNG(seed), so runs seeded 0, 1, 2,
+    ... directly would share all but one particle stream with their neighbours
+    (adjacent runs started from 63 of the same 64 trees). Spacing the seeds by
+    particles + 1 gives every run streams of its own, while run s of every
+    proposal still starts from the same trees, so runs stay paired across samplers.
+    SMC runs made before 2026-12-01 used the run's seed directly.
+    """
+    return cfg['seed'] * (cfg['particles'] + 1)
+
+
 def run_smc(cfg):
     X_train, _, y_train, _ = load_data(cfg['dataset'])
     problem, target, proposal = build(cfg, X_train, y_train)
@@ -570,7 +583,7 @@ def run_smc(cfg):
         return budget is not None and reads >= budget
 
     rec.start()
-    smc.sample(cfg['steps'], cfg['particles'], seed=cfg['seed'],
+    smc.sample(cfg['steps'], cfg['particles'], seed=smc_seed(cfg),
                verbose=False, callback=record)
 
     out = rec.arrays()

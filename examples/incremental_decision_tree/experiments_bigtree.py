@@ -108,6 +108,12 @@ GROUPS = LazyGroups(
     mcmc64=lambda: adapt(at_64([("DA", {}), ("HINTS", dict(levels=2))]), "iters", MCMC_RECORDS, tree_cap()),
     mcmc64_binary=lambda: adapt(at_64([("HINTS", dict(levels=6, branching=2))]), "iters", MCMC_RECORDS,
                                 tree_cap()),
+    # The HINTS runs of mcmc64 again (2026-12-01), after the fix to the marginal
+    # split proposal's density when its subset has no candidate gap (moves._lq_xbart),
+    # which HINTS unit vertices at 1/64 met on small nodes. DA was unaffected and is
+    # not rerun: analyse DA from ch3_bigtree64 with HINTS from this run. The binary
+    # control is rerun from mcmc64_binary under a new run id.
+    mcmc64_hints=lambda: adapt(at_64([("HINTS", dict(levels=2))]), "iters", MCMC_RECORDS, tree_cap()),
 )
 
 EXPERIMENTS = GROUPS["pilot"]

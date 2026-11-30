@@ -21,6 +21,22 @@ def cfg(**overrides):
     return dict(sd.DEFAULT_CFG, **overrides)
 
 
+def test_smc_runs_have_random_streams_of_their_own():
+    """
+    DiscreteVariableSMC seeds particle i with RNG(seed + 1 + i) and resampling with
+    RNG(seed). The seeds the harness hands it must give every run of a configuration
+    streams no other run uses: seeding runs 0, 1, 2, ... directly made adjacent runs
+    share 63 of their 64 particle streams, and so start from nearly the same trees.
+    """
+    particles = 64
+    used = set()
+    for run in range(16):
+        seed = sd.smc_seed(cfg(seed=run, particles=particles))
+        streams = {seed} | {seed + 1 + i for i in range(particles)}
+        assert not streams & used, f"run {run} reuses another run's random streams"
+        used |= streams
+
+
 def test_a_bare_string_names_one_proposal_not_its_letters():
     checked = sd.validate_cfg(cfg(proposals="HINTS", samplers="mcmc"))
     assert checked["proposals"] == ["HINTS"]
