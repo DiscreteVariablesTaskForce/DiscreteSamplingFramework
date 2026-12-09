@@ -24,8 +24,15 @@ Groups and run ids, with the tempered runs they pair with:
                   (ch3_budget_marginal_fix, ch3_budget_marginal_hepmass_fix)
   mcmc_bigtree    ch3_bigtree_untempered        large trees, all four datasets
                   (ch3_bigtree_fix, experiments_bigtree_rerun.py)
+  mcmc64          ch3_untempered64              cap 100, uniform splits, 1/64,
+                                                HINTS [1,8,8] (fused_branch8)
+  mcmc64_binary   ch3_untempered64_binary       cap 100, uniform splits, 1/64,
+                                                HINTS binary (fused_split64)
 
-At block size 1/64 the untempered SMC runs are in experiments_smc64.py.
+At block size 1/64 the untempered SMC runs are in experiments_smc64.py; the two
+mcmc64 groups (added 2026-12-09) are their MCMC partners, on SUSY and HEPMASS. File
+names carry neither the hierarchy nor `temper`, so each shape is a run id of its own.
+The tempered 1/64 chains took at most 2.5 h.
 
 Block sizes as in the tempered runs: 1/4-1/32 on SUSY and HEPMASS, 1/4-1/16 on
 Sensorless, 1/4-1/8 on Digits, binary hierarchy. Chains and runs as the tempered
@@ -60,6 +67,10 @@ From the clone, with the virtualenv active:
         PREP_CORES=4 SPLIT=2 CORES=32 TIME=72:00:00 EVAL_CORES=32 EVAL_TIME=24:00:00 slurm/submit.sh
     RUN_ID=ch3_bigtree_untempered EXPERIMENTS="$E::mcmc_bigtree" \\
         PREP_CORES=4 SPLIT=4 CORES=16 TIME=72:00:00 EVAL_CORES=64 EVAL_TIME=24:00:00 slurm/submit.sh
+    RUN_ID=ch3_untempered64 EXPERIMENTS="$E::mcmc64" \\
+        PREP_CORES=4 SPLIT=4 CORES=16 TIME=12:00:00 EVAL_CORES=64 EVAL_TIME=24:00:00 slurm/submit.sh
+    RUN_ID=ch3_untempered64_binary EXPERIMENTS="$E::mcmc64_binary" \\
+        PREP_CORES=4 SPLIT=4 CORES=16 TIME=12:00:00 EVAL_CORES=64 EVAL_TIME=24:00:00 slurm/submit.sh
 """
 import experiments_bigtree as big
 import experiments_budget_fused as fused_lists
@@ -107,6 +118,8 @@ GROUPS = big.LazyGroups(
                               + hier_fused_lists.GROUPS["hepmass_binary"]),
     mcmc_marginal=lambda: mcmc(marginal_lists.GROUPS["mcmc_hints"] + marginal_lists.GROUPS["mcmc_hepmass_hints"]),
     mcmc_bigtree=lambda: mcmc(big.GROUPS["mcmc"] + big.GROUPS["mcmc_hepmass"]),
+    mcmc64=lambda: mcmc(hier_fused_lists.GROUPS["branch8"]),
+    mcmc64_binary=lambda: mcmc(hier_fused_lists.GROUPS["split64"]),
 )
 
 EXPERIMENTS = []   # name a group: EXPERIMENTS="$E::<group>"
