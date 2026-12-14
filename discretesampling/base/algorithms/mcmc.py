@@ -15,20 +15,14 @@ class DiscreteVariableMCMC():
         self.initialProposal = initialProposal
         self.target = target
 
-    def sample(self, N, seed=0, verbose=True, callback=None, keep_samples=False, mixed_in=1000):
-        """
-        Run up to N iterations. `callback(i, current, accepted)` is called after
-        each one, and the run stops early if it returns a true value, which is
-        how a run is given a budget of cost rather than of iterations.
-        """
+    # callback(i, current, accepted) is called every iteration; returning True stops the run
+    def sample(self, N, seed=0, verbose=True, callback=None, keep_samples=True, mixed_in=1000):
         rng = RNG(seed)
         initialSample = self.initialProposal.sample(rng)
         current = initialSample
 
         samples = []
-        # Diagnostics: the proportion of proposals accepted, over the whole run
-        # and over the last mixed_in iterations. Recorded rather than returned so
-        # the return type is unchanged.
+        # acceptance rates, overall and over the last mixed_in iterations
         accepted = []
 
         display_progress_bar = verbose
@@ -55,12 +49,9 @@ class DiscreteVariableMCMC():
             q = rng.random()
             # Accept/Reject
             was_accepted = q < acceptance_probability
+            accepted.append(bool(was_accepted))
             if was_accepted:
                 current = proposed
-                accepted.append(True)
-            else:
-                # Do nothing
-                accepted.append(False)
 
             stop = callback is not None and callback(i, current, was_accepted)
             if keep_samples:

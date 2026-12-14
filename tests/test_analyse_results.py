@@ -1,8 +1,3 @@
-"""
-The analysis recomputes each stored tree's log posterior from its stored
-splits and leaf counts, since the runs store trees and not their scores. It
-must give exactly what the target gave the live tree.
-"""
 import os
 import sys
 

@@ -37,12 +37,8 @@ class DiscreteVariableSMC():
         self.initialProposal = initialProposal
         self.target = target
 
+    # callback(t, particles, logWeights, neff, resampled) is called every step; returning True stops the run
     def sample(self, Tsmc, N, seed=0, verbose=True, callback=None):
-        """
-        Run up to Tsmc steps with N particles. `callback(t, particles,
-        logWeights, neff, resampled)` is called after each step, and the run
-        stops early if it returns a true value.
-        """
         loc_n = int(N/self.exec.P)
         rank = self.exec.rank
         mvrs_rng = RNG(seed)

@@ -5,10 +5,6 @@ from discretesampling.domain.incremental_decision_tree.tree_ops import IncBDTree
 
 
 class IncrementalTree(IncBDTree, types.DiscreteVariable):
-    """
-    A particle for the incremental decision tree domain.
-    """
-
     @classmethod
     def getProposalType(cls):
         from discretesampling.domain.incremental_decision_tree.proposals.mh \
@@ -26,8 +22,6 @@ class IncrementalTree(IncBDTree, types.DiscreteVariable):
         from discretesampling.domain.incremental_decision_tree.initial_proposal \
             import IncrementalTreeInitialProposal
         return IncrementalTreeInitialProposal
-
-    # -------------------- identity -------------------- #
 
     def __eq__(self, other):
         if not isinstance(other, IncBDTree):
@@ -57,16 +51,9 @@ class IncrementalTree(IncBDTree, types.DiscreteVariable):
 
     __repr__ = __str__
 
-    # -------------------- encoding -------------------- #
-
+    # the number of internal nodes, then their rows
     @classmethod
     def encode(cls, x):
-        """
-        Encode a tree as a 1D array of floats, for use in a particle's state vector.
-        The first element is the number of rows in the tree, followed by the
-        rows themselves, flattened. Each row is 6 floats:
-        [node_id, feat, thr, left_child, right_child, leaf_class]
-        """
         rows = np.asarray(x.tree, dtype=np.float64).ravel() if x.tree \
             else np.empty(0, dtype=np.float64)
         return np.hstack((np.array([len(x.tree)], dtype=np.float64), rows))

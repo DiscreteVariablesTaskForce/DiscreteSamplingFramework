@@ -16,30 +16,8 @@ from discretesampling.domain.incremental_decision_tree.diagnostics import (
     APPLIED, BARRED as BARRED_OUT, INADMISSIBLE, SCREENED_OUT, STAY)
 
 
+# Flat HINTS: one sweep with a move for each block of rows
 class FlatHINTSProposal(IncrementalTreeProposalBase):
-    """
-    Flat, single-level Hierarchical Importance with Nested Training Samples
-    (HINTS) as a proposal for the incremental decision tree domain.
-    HINTSProposal is the nested version.
-    Draw a subtree, partition its rows into blocks, and run one move per block,
-    applying the moves sequentially to a private copy of the tree.
-    The log proposal correction is the sum of the surrogate log-densities of the accepted moves.
-
-    Parameters
-    ----------
-    target   : IncrementalTreeTarget
-        The target distribution to sample from.
-    ss_prop  : float, optional
-        Approximation of number of blocks, 1/ss_prop. Default 0.1.
-    min_data : int, optional
-        Minimum number of rows per block. Default None.
-    equal_blocks : bool, optional
-        Cut the rows into blocks of equal size, labelled in a random order
-        (True), or give every row an independent, uniformly random block label
-        (False), which is cheaper per draw but gives blocks of binomial size.
-        Default True.
-    """
-
     def __init__(self, target, ss_prop=0.1, min_data=None, equal_blocks=True):
         super().__init__()
         self.target = target
@@ -48,16 +26,9 @@ class FlatHINTSProposal(IncrementalTreeProposalBase):
         self.min_data = int(min_data) if min_data is not None \
             else max(1, self.problem.n_rows // 10)
         self.n_blocks_total = 0
-        # Holds each sweep's split of the rows under the subtree root; a new
-        # split is drawn into it at the start of every sweep with more than
-        # one block.
         self.blocks = RowBlocks(self.problem.n_rows, equal=equal_blocks,
                                 reads=self.problem.reads)
-        # Assert after every applied inner move that the sweep's working tree
-        # is still admissible. Off in production (it is a walk of the subtree
-        # per move); the tests turn it on, because an inadmissible intermediate
-        # state is the one failure mode of this sweep that shows up only as a
-        # few percent of bias in the sampled distribution.
+        # check the tree after every move, for the tests
         self.validate_intermediate = False
 
     def reset_counters(self):
@@ -81,21 +52,8 @@ class FlatHINTSProposal(IncrementalTreeProposalBase):
         return self._finish_sweep(x, state_new, subtree_root, forward, reverse)
 
     def _sweep(self, x, ctx, rng, num_blocks):
-        """
-        Run a sweep of moves, one per block, applying them to a private copy of
-        the tree. Return the new tree and the sum of the surrogate log-densities
-        of the accepted moves in both directions.
-        The sweep is a single proposal, so the forward and reverse log-densities
-        are accumulated and returned to be added to the particle's log proposal
-        correction.
-        """
         if num_blocks > 1:
-            # A fresh random split of the rows under the subtree root. Because
-            # it is new every sweep, and equal-size blocks are labelled in a
-            # random order, the block labels are exchangeable, so the sweep
-            # that visits the blocks in reverse order is as likely as this
-            # one, and visiting them in label order is enough for the path
-            # correction.
+            # new random blocks for every sweep
             self.blocks.draw(np.concatenate(list(ctx.leaf_idx.values())),
                              num_blocks, rng)
 
@@ -111,11 +69,7 @@ class FlatHINTSProposal(IncrementalTreeProposalBase):
             leaves = subtree_leaves(state_new, ctx, node)
             leaf_rows = [ctx.leaf_idx[leaf] for leaf in leaves]
             n_rows = sum(len(rows) for rows in leaf_rows)
-            # The leaf's full rows for a grow, not the block. The
-            # min_samples_leaf test inside evaluate_subtree_move is a property
-            # of the proposed tree, and screening it on a fraction of the rows
-            # would let FlatHINTS accept trees the other methods reject -- at which
-            # point the three are no longer sampling the same target.
+            # use all of the leaf's rows to check min_samples_leaf
             prop_correction, prop_move = evaluate_subtree_move(
                 state_new, ctx, move, node,
                 leaf_rows[0] if move == "grow" else None, rng)
@@ -136,13 +90,7 @@ class FlatHINTSProposal(IncrementalTreeProposalBase):
                 self._log(move, node, n_rows, SCREENED_OUT, n_sub, dsurr)
                 continue
 
-            # Every state the sweep passes through has to be admissible, not
-            # just the one it ends on. From a state with a starved leaf, a
-            # prune can merge that leaf away -- and the grow that would undo it
-            # is barred by valid_split, so the move has forward probability
-            # and no reverse path at all. The correction assumes each inner
-            # step is reversible with respect to its own surrogate, so one such
-            # move biases the whole sweep. Only a change can starve a leaf.
+            # every tree in the sweep must be admissible, and only a change can break this
             if move == "change":
                 partition = change_partition(
                     state_new, node, prop_move['feat'], prop_move['thr'],
@@ -163,12 +111,7 @@ class FlatHINTSProposal(IncrementalTreeProposalBase):
                     f"than min_samples_leaf rows. Every state in the sweep must be "
                     f"admissible or the inner steps stop being reversible.")
 
-            # Proposal terms cancel and must not be added: for a
-            # pi-hat-reversible inner step, Q(y->x)/Q(x->y) is exactly
-            # pi-hat(x)/pi-hat(y). The surrogate changes from block to block,
-            # so these accumulate rather than telescope -- which is exactly
-            # why the total has to be carried on the particle instead of
-            # recomputed from (x, x') later.
+            # the q terms cancel, leaving the surrogates of each block
             forward += v_sub_prime
             reverse += v_sub
             self.n_inner_moves += 1

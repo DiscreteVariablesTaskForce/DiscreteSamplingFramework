@@ -1,39 +1,3 @@
-"""
-Run a list of sampler_diagnostics.py experiments in one go.
-
-List what to run in examples/incremental_decision_tree/experiments.py (or point --file at a copy of it),
-then:
-
-    python examples/incremental_decision_tree/run_experiments.py --list
-    python examples/incremental_decision_tree/run_experiments.py
-    python examples/incremental_decision_tree/run_experiments.py --index 2
-    python examples/incremental_decision_tree/run_experiments.py --run-id my_sweep
-    python examples/incremental_decision_tree/run_experiments.py --run-id my_sweep --skip-existing
-
---skip-existing resumes a sweep that stopped partway: every experiment whose
-files are already in Results/<run-id>/ is skipped. Within an experiment, a
-chain that raises is run once more before the experiment is given up on.
-
-Every experiment in the list writes into the same Results/<run-id>/ directory
--- one run-id for the whole sweep, not one per experiment -- so
-`evaluate_results.py --run-id <that>` evaluates all of them in one go and
-`plot_diagnostics.py --run-id <that> --name <one of them>` reads any of them
-back afterwards. Each (sampler, proposal) of an entry is written to
-<dataset>_<sampler>_<proposal>_<ss_prop * 100>[_init<N>|_init-<name>].h5, and two experiments that
-would write the same file are refused before anything runs, rather than one
-silently overwriting the other partway through a long sweep.
-
-This step only samples and stores trees. No predictive metric is computed
-until evaluate_results.py is run over what it wrote; see sampler_diagnostics.py
-for why the two are separate.
-
-Experiments run one after another; each one's jobs (default: the CPUs this
-process may use, minus one, at most 8; --jobs sets it for every experiment)
-parallelises its chains across processes. There is no cross-experiment
-parallelism here -- run several of these at once with the same --run-id and
-different --index values, which is what slurm/submit.sh does as a SLURM job
-array. --count prints the size that array needs.
-"""
 import argparse
 import glob
 import importlib.util
@@ -49,13 +13,12 @@ from sampler_diagnostics import DEFAULT_CFG, prepare_data, run_sweep, validate_c
 DEFAULT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "experiments.py")
 
 
+# the EXPERIMENTS list of a Python file
 def load_experiments(path):
-    """The EXPERIMENTS list out of a Python file, loaded by path rather than
-    import so --file can point anywhere, not just at a sibling of this script.
-    `path::NAME` reads GROUPS[NAME] from the file instead, so that one file can
-    hold the lists of several runs (each its own --run-id, when their file
-    names would otherwise clash)."""
     path, _, group = path.partition("::")
+    folder = os.path.dirname(os.path.abspath(path))
+    if folder not in sys.path:
+        sys.path.append(folder)
     spec = importlib.util.spec_from_file_location("experiments_module", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -70,14 +33,8 @@ def load_experiments(path):
         raise SystemExit(f"{path} defines no EXPERIMENTS list") from None
 
 
+# join the parts of a --split run into one file per experiment
 def merge_parts(results_dir):
-    """
-    Join the parts a --split run wrote under results_dir/parts/part*/ into one
-    file per experiment in results_dir, the parts in order, so that Run_k is
-    the chain of seed k as in an unsplit run. A file is only joined once every
-    part has it; the parts it came from are then deleted. Files already in
-    results_dir are left alone.
-    """
     import h5py
     parts_root = os.path.join(results_dir, "parts")
     part_dirs = sorted(glob.glob(os.path.join(parts_root, "part*")))
@@ -121,25 +78,18 @@ def merge_parts(results_dir):
 
 
 def experiment_files(entry):
-    """The .h5 files one entry writes, one per (sampler, proposal)."""
     cfg = validate_cfg(dict(DEFAULT_CFG, **entry))
     return [experiment_filename(cfg["dataset"], s, p, cfg["ss_prop"], init_of(cfg))
             for s in cfg["samplers"] for p in cfg["proposals"]]
 
 
 def stored_entries(experiments):
-    """The experiments as config.json records them: as given, plus the
-    init_tree_size each one runs with, so that a reader never takes a missing
-    one for a stump (see results_io.LEGACY_INIT_TREE_SIZE)."""
     return [dict(entry, init_tree_size=dict(DEFAULT_CFG, **entry)["init_tree_size"])
             for entry in experiments]
 
 
+# no two experiments may write the same file
 def check_for_collisions(experiments):
-    """Every experiment's files, checked for a repeat before any of them runs:
-    two experiments writing the same file would overwrite each other, and
-    finding that out after a long sweep has already run the first one is a far
-    worse time than before it starts."""
     seen = {}
     for i, entry in enumerate(experiments):
         for filename in experiment_files(entry):
@@ -153,46 +103,30 @@ def check_for_collisions(experiments):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(description="Run the experiments listed in experiments.py.")
     p.add_argument("--file", default=DEFAULT_FILE,
                    help="Python file defining an EXPERIMENTS list of dicts")
     p.add_argument("--list", action="store_true",
                    help="print the experiments (index, name, overrides) and exit")
     p.add_argument("--index", type=int, default=None,
-                   help="run only the n-th experiment of the list (config.json "
-                        "still records the whole list, so a SLURM array of these "
-                        "sharing one --run-id evaluates as one sweep)")
+                   help="run only the n-th experiment of the list")
     p.add_argument("--count", action="store_true",
                    help="check the whole list, print how many experiments it has "
                         "and exit: the size of the SLURM array to run it as")
     p.add_argument("--prepare", action="store_true",
-                   help="split every dataset the list uses once, into "
-                        "<results-root>/<run-id>/data/, and exit; jobs run with "
-                        "DSF_DATA_CACHE pointing there read it instead of the "
-                        "CSV (slurm/submit.sh does both)")
+                   help="only split the datasets and save them in <results-root>/<run-id>/data/")
     p.add_argument("--jobs", type=int, default=None,
-                   help="processes each experiment's chains are spread over, in "
-                        "place of each entry's own jobs (on SLURM: the CPUs the "
-                        "task was given)")
+                   help="processes per experiment, in place of its own jobs setting")
     p.add_argument("--results-root", default="Results")
     p.add_argument("--run-id", default=None,
                    help="results directory shared by every experiment in this "
                         "sweep, under --results-root (default: a timestamp)")
     p.add_argument("--split", type=int, default=1,
-                   help="run each experiment's chains as this many parts, one per "
-                        "--index, so that each SLURM task needs only chains/split "
-                        "cores: --index i runs part i %% split of experiment "
-                        "i // split, and --count counts parts. The parts are "
-                        "written under <run>/parts/ and joined by --merge-parts")
+                   help="split each experiment's chains into this many parts, one per --index")
     p.add_argument("--merge-parts", action="store_true",
-                   help="join the parts a --split run wrote into the usual one "
-                        "file per experiment, then delete them, and exit "
-                        "(slurm/evaluate.sbatch does this before evaluating)")
+                   help="only join the parts written by --split")
     p.add_argument("--skip-existing", action="store_true",
-                   help="resume the sweep in --run-id: skip every experiment "
-                        "whose .h5 files are all already there (one with only "
-                        "some of them is run again in full)")
+                   help="skip the experiments of --run-id that are already finished")
     args = p.parse_args()
     if args.merge_parts:
         if not args.run_id:
@@ -221,7 +155,6 @@ def main():
         if args.index is None and not (args.list or args.count or args.prepare):
             raise SystemExit("--split needs --index: each part is its own task")
 
-    # What this invocation runs; the whole list is still checked and recorded.
     selected = list(enumerate(experiments))
     part = None
     if args.index is not None:
@@ -244,8 +177,7 @@ def main():
             print(f"{i}\t{files}\t{entry}")
         return
 
-    # All of them, before any runs: a bad entry found after hours of the ones
-    # ahead of it is the expensive way to find it.
+    # check every entry before running any
     for i, entry in enumerate(experiments):
         try:
             validate_cfg(dict(DEFAULT_CFG, **entry))
@@ -269,8 +201,7 @@ def main():
             print(f"prepared {dataset}: {prepare_data(dataset, cache_dir)}")
         return
     os.makedirs(results_dir, exist_ok=True)
-    # The whole list, whichever part of it runs here: an array of --index runs
-    # writes the same file from every task, and the evaluation reads it back.
+    # record the whole list, whichever part of it runs here
     write_run_config(results_dir, {
         "experiments_file": os.path.abspath(args.file),
         "experiments": stored_entries(experiments),
@@ -282,8 +213,7 @@ def main():
         merged = all(os.path.exists(os.path.join(results_dir, f)) for f in filenames)
         out_dir = results_dir
         if part is not None:
-            # This task's share of the chains, at the seeds an unsplit run
-            # would have given them, written beside the other parts.
+            # this task's share of the chains
             chains = dict(DEFAULT_CFG, **entry)["chains"] // args.split
             entry = dict(entry, chains=chains, chain_offset=part * chains)
             out_dir = os.path.join(results_dir, "parts", f"part{part:03d}")

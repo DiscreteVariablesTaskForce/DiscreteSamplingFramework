@@ -1,59 +1,3 @@
-"""
-Plot the files examples/incremental_decision_tree/sampler_diagnostics.py (or run_experiments.py) and
-examples/incremental_decision_tree/evaluate_results.py write into Results/<run-id>/.
-
-    python examples/incremental_decision_tree/sampler_diagnostics.py --dataset wine --run-id wine_baseline
-    python examples/incremental_decision_tree/evaluate_results.py --run-id wine_baseline
-    python examples/incremental_decision_tree/plot_diagnostics.py --name wine_10 --run-id wine_baseline
-
-The sampler's own columns (tree size, ESS, the move log) come off the .h5
-files; the predictive metrics come off the *_metrics.npz beside them, which is
-where evaluate_results.py puts them. So the metric figure needs the run to have
-been evaluated -- it says so and skips itself if it has not been, rather than
-evaluating anything here: an evaluation is minutes to hours of work and belongs
-in the step that is built to be re-run with different splits and strides.
-
---run-id defaults to whichever run is newest under --results-root, and --name
-to every experiment that run's config.json lists, so a plain `python
-examples/incremental_decision_tree/plot_diagnostics.py` plots everything in the sweep that was just run
-without having to name any of it. --name narrows that: an experiment is
-<dataset>_<ss_prop * 100> (covtype_12p5, say), and covers every
-<dataset>_<sampler>_<proposal>_<ss_prop * 100>.h5 at that subsample level,
-plus the full-data MH files (tagged 100) as the reference to compare against.
-Naming several plots each of them, and adds one all_move_outcomes.png putting
-every configuration of every one of them in a single grid.
-
-Every proposal (and both samplers) found for --name in the run directory is
-overlaid on the same axes, so the point of each figure is the comparison
-between them:
-
-  {name}_metric.png     --metric against iteration (MCMC) / step (SMC), mean
-                        over chains with the interquartile range shaded
-  {name}_tree_size.png  tree size, same layout
-  {name}_moves.png      move type x outcome as a stacked bar per proposal --
-                        MoveLog.format_counts()'s table, drawn instead of
-                        tabulated. Skipped if a run has no move log (the
-                        harness's --no-moves).
-  {name}_move_outcomes.png
-                        the same moves, but with the proposal's screen crossed
-                        with what the sampler then did, and the acceptance rate
-                        of each move type on its axis. This is where a
-                        proposal's work goes -- how much of it the surrogate
-                        throws away, how much survives the screen only to be
-                        rejected, and (for HINTS) how much is screened out of a
-                        sweep that lands anyway. SMC panels read "kept" rather
-                        than "accepted": it reweights particles instead of
-                        rejecting them, so surviving the proposal is as far as
-                        the question goes.
-  all_move_outcomes.png the same, with every experiment plotted in one grid.
-                        Only when more than one is being plotted.
-  {name}_ess.png        SMC only: effective sample size against step
-
-A run's own iteration/step axis is trusted rather than recomputed: it comes
-from the same --metric-every the harness recorded with, so chains from
-different harness invocations plot correctly side by side even if their
-settings differed.
-"""
 import argparse
 import os
 
@@ -69,29 +13,15 @@ from sampler_diagnostics import DEFAULT_CFG
 
 
 def known_names(cfg):
-    """
-    The experiment names a results directory's config.json covers, for the
-    "no such experiment" message below. [] if there is nothing to consult
-    (an old results directory, or one hand-populated with .h5 files).
-    """
     return experiment_names(cfg, DEFAULT_CFG)
 
 
 def find_runs(results_dir, name):
-    """
-    {(sampler, proposal): [run, ...]} for the experiment called `name` in
-    this run directory -- the sampler's own per-iteration columns.
-    """
     return {key: load_experiment_hdf5(path)
             for key, path in find_experiment_files(results_dir, name).items()}
 
 
 def find_metrics(results_dir, name):
-    """
-    {(sampler, proposal): {metric: (n_runs, n_points) array}} for the same
-    experiment, off the *_metrics.npz evaluate_results.py wrote. Empty for a
-    run that has not been evaluated yet.
-    """
     try:
         dataset, ss_prop, init = parse_experiment(name)
     except ValueError:
@@ -108,21 +38,6 @@ def find_metrics(results_dir, name):
 
 
 def find_runs_with_metrics(results_dir, name):
-    """
-    find_runs, with each run's evaluated metrics folded back into its own
-    column dict -- so a run reads as one {column: array} mapping holding both
-    what the sampler recorded and what the evaluation produced:
-
-        run['n_nodes']         per iteration, from the .h5
-        run['test_accuracy']   per evaluated record, from the .npz
-        run['metric_iter']     the iteration each of those came from
-
-    The two are on different axes -- the metrics are only as dense as the
-    storing and the --stride left them -- so `metric_iter` is what lines them
-    up, e.g. `run['cumulative_time'][run['metric_iter']]` for a metric against
-    wallclock. An experiment with no metrics file is returned unchanged rather
-    than dropped.
-    """
     runs_by_key = find_runs(results_dir, name)
     for key, found in find_metrics(results_dir, name).items():
         runs = runs_by_key.get(key)
@@ -131,7 +46,7 @@ def find_runs_with_metrics(results_dir, name):
         columns = {k: v for k, v in found.items() if k not in BOOKKEEPING}
         n_evaluated = min((len(v) for v in columns.values()), default=0)
         if n_evaluated != len(runs):
-            # An experiment evaluated before a re-run added or lost a chain.
+            # evaluated before some of the runs were added or removed
             print(f"[warning] {name} {key[0]}-{key[1]}: metrics cover "
                   f"{n_evaluated} run(s) but the .h5 holds {len(runs)}; "
                   f"re-run evaluate_results.py --overwrite. Skipping them.")
@@ -153,8 +68,8 @@ def _ordered(keys):
                                        if k[1] in PROPOSAL_ORDER else 99))
 
 
+# mean over the runs, with the interquartile range shaded
 def _band(ax, x, y, color, label):
-    """Mean over runs, IQR shaded -- the one plot idiom every figure below uses."""
     lo, hi = np.percentile(y, [25, 75], axis=0)
     ax.fill_between(x, lo, hi, color=color, alpha=0.2)
     ax.plot(x, y.mean(axis=0), color=color, lw=1.4, label=label)
@@ -179,9 +94,7 @@ def plot_metric(metrics_by_key, metric, out_path, plt, run_id):
             found = metrics_by_key[(sampler, proposal)]
             if metric not in found:
                 continue
-            # One row per chain / repeat, one column per evaluated record; the
-            # x-axis is the iteration each of those came from, which the
-            # evaluation recorded rather than the plot recomputing it.
+            # one row per run, one column per record
             _band(ax, found['iterations'], found[metric],
                   PROPOSAL_COLOR.get(proposal), proposal)
         ax.set_xlabel("iteration" if sampler == "mcmc" else "step")
@@ -266,9 +179,7 @@ def plot_moves(runs_by_key, out_path, plt):
         for ax in axes[row][len(cols):]:
             ax.set_visible(False)
 
-    # Built from the fixed colour table rather than collected off one subplot:
-    # which outcomes appear differs by proposal (MH never screens, HINTS never
-    # "proposes"), so no single subplot's handles cover every colour in use.
+    # the same legend for every panel
     handles = [Patch(color=outcome_colors[oi], label=oname)
                for oi, oname in enumerate(dg.OUTCOMES) if oname != "stay"]
     fig.legend(handles=handles, loc="upper center", ncol=len(handles),
@@ -278,54 +189,25 @@ def plot_moves(runs_by_key, out_path, plt):
     print(f"wrote {out_path}")
 
 
-# --------------------------------------------------------------------------- #
-# move outcomes, crossed with the sampler's own accept/reject
-# --------------------------------------------------------------------------- #
-#
-# What the proposal did with a move (diagnostics.OUTCOMES) is only half of what
-# became of it. DA and HINTS screen a move against a surrogate before the outer
-# Metropolis step ever sees it, so a move can pass the screen and still be
-# thrown away by the sampler -- and, inside a HINTS sweep, be thrown away by
-# the screen while the sweep it belonged to is accepted. Crossing the two is
-# what says where a proposal's work actually goes.
+# what happened to each move, including the sampler's accept/reject step
 
 FATES = (
-    "screened in, accepted",         # survived the screen and the sampler took it
-    "accepted, no screen",           # MH, and DA's skip-the-screen path
-    "screened in, rejected",         # the screen passed it, the sampler did not
-    "screened out, sweep accepted",  # HINTS: the sweep landed, this move did not
+    "screened in, accepted",         # passed the screen and accepted
+    "accepted, no screen",           # MH, or DA without a screen
+    "screened in, rejected",         # passed the screen but rejected
+    "screened out, sweep accepted",  # HINTS: the sweep was accepted without this move
     "screened out",
     "rejected, no screen",
-    "barred / inadmissible",         # never reached the target at all
-    "no move available",             # a "stay": no node could be drawn
+    "barred / inadmissible",         # never evaluated
+    "no move available",             # no node to move
 )
 FATE_COLORS = ("#98df8a", "#2ca02c", "#ff7f0e", "#1f77b4", "#ff9896",
                "#d62728", "#7f7f7f", "#c7c7c7")
-# The fates that put a move into the chain's state. This is the numerator of
-# every acceptance rate below: a move screened out of an accepted HINTS sweep
-# was not accepted -- the sweep was, without it.
+# fates that change the chain's state
 ACCEPTED_FATES = (0, 1)
 
 
 def move_fates(run):
-    """
-    (len(dg.MOVES), len(FATES)) counts for one MCMC run's move log.
-
-    The join is on the call index: the move log tags every move with the
-    sample() call it came from, and MCMC makes exactly one call per iteration
-    in order, so that index is also the iteration whose accept/reject settled
-    it. MH and DA emit one move per call, HINTS one per block, which is the
-    whole reason to count moves rather than iterations.
-
-    SMC has no accept/reject step -- it reweights particles rather than
-    rejecting them, so a call that proposed something always becomes the new
-    particle. Surviving the proposal is then the whole story, and the three
-    "rejected" fates below are structurally empty for it. Everything else,
-    including how much of the proposal's work the screen throws away, reads the
-    same for both samplers.
-
-    None for a run with no move log (sampled with --no-moves).
-    """
     if 'move' not in run:
         return None
     move = np.asarray(run['move'], dtype=np.int64)
@@ -335,13 +217,9 @@ def move_fates(run):
     call_id = np.asarray(run['call_id'], dtype=np.int64)
     call_outcome = np.asarray(run['call_outcome'], dtype=np.int64)
 
-    # A call the proposal gave up on handed the state straight back, and an
-    # outer MH step then "accepts" it trivially -- the target and proposal
-    # terms cancel. Only a call that actually proposed something can carry a
-    # real acceptance, which is why call_outcome is consulted either way, and
-    # not just the accept flag.
+    # a call that proposed nothing is always accepted, so do not count it
     took = call_outcome == dg.PROPOSED
-    if 'accepted' in run:                       # MCMC: the outer step decided
+    if 'accepted' in run:                       # MCMC only
         accepted = np.asarray(run['accepted']).astype(bool)
         if len(accepted) != len(call_id):
             raise ValueError(
@@ -353,8 +231,7 @@ def move_fates(run):
     outer[call_id[took]] = True
 
     acc = outer[call]
-    # dsurr is the surrogate ratio the screen used, and nan when there was no
-    # screen -- so it is exactly the record of whether this move was screened.
+    # dsurr is nan if the move was not screened
     screened = ~np.isnan(dsurr)
     inner_ok = (outcome == dg.PROPOSED) | (outcome == dg.APPLIED)
     inner_no = outcome == dg.SCREENED_OUT
@@ -377,11 +254,9 @@ def move_fates(run):
 
 
 def _fate_panel(ax, table, title, sampler, plt):
-    """One method's move-type x fate stacked bars, labelled with the rates."""
     import matplotlib.patheffects as pe
 
-    # SMC never rejects, so "accepted" would overstate what its green means:
-    # a move that survived the proposal, not one an outer step chose to take.
+    # SMC has no accept/reject step
     verb = "accepted" if sampler == "mcmc" else "kept"
 
     totals = table.sum(axis=1)
@@ -397,8 +272,7 @@ def _fate_panel(ax, table, title, sampler, plt):
                edgecolor='black', linewidth=0.6, label=FATES[k])
         for j, height in enumerate(heights):
             share = height / counts[j].sum()
-            # Only labels with room to be read: the small slices are what made
-            # the stacked percentages illegible, and the bar shows them anyway.
+            # label only the slices with enough room
             if share >= 0.03:
                 ax.text(xs[j], bottom[j] + height / 2, f"{100 * share:.2f}%",
                         ha='center', va='center', size=9, weight='bold',
@@ -407,8 +281,7 @@ def _fate_panel(ax, table, title, sampler, plt):
                                                     foreground='black')])
         bottom += heights
 
-    # A "stay" is not a move that was rejected, it is a call with no move in
-    # it, so it carries no acceptance rate and is kept out of the panel's.
+    # a stay is not a move, so it has no acceptance rate
     real = [j for j, i in enumerate(shown) if dg.MOVES[i] != "stay"]
     accepted = counts[:, list(ACCEPTED_FATES)].sum(axis=1)
     labels = []
@@ -431,19 +304,6 @@ def _fate_panel(ax, table, title, sampler, plt):
 
 
 def plot_move_outcomes(panels, out_path, plt):
-    """
-    One stacked bar chart per MCMC configuration: every move the proposal
-    considered, by move type and by what became of it.
-
-    `panels` is [(title, sampler, [run, ...]), ...]; the runs of one
-    configuration are summed, since a chain (or an SMC repeat) is a repeat
-    rather than a separate condition.
-
-    Both samplers appear, but they answer slightly different questions: for
-    MCMC the green fates are moves an outer Metropolis step chose to take, for
-    SMC they are moves that survived the proposal, which SMC then reweights
-    rather than accepting. The panels say which, and move_fates explains why.
-    """
     tables = []
     for title, sampler, runs in panels:
         found = [move_fates(run) for run in runs]
@@ -465,10 +325,7 @@ def plot_move_outcomes(panels, out_path, plt):
     for ax in flat[len(tables):]:
         ax.set_visible(False)
 
-    # Built from the fixed colour table rather than collected off one panel:
-    # which fates appear differs by proposal (MH never screens, HINTS never
-    # reaches the outer step with an unscreened move), so no single panel's
-    # handles cover every colour in use.
+    # the same legend for every panel
     from matplotlib.patches import Patch
     fig.legend(handles=[Patch(facecolor=c, edgecolor='black', label=name)
                         for name, c in zip(FATES, FATE_COLORS)],
@@ -506,14 +363,9 @@ def plot_ess(runs_by_key, out_path, plt):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(description="Plot the diagnostics of a run.")
     p.add_argument("--name", nargs="+", default=None,
-                   help="experiments to plot (default: every one this run's "
-                        "config.json lists). Naming several plots each of "
-                        "them and puts all their configurations in one "
-                        "move outcome grid, for comparing settings side by "
-                        "side")
+                   help="experiments to plot (default: all of them)")
     p.add_argument("--results-root", default="Results")
     p.add_argument("--run-id", default=None,
                    help="results directory under --results-root "
@@ -540,9 +392,7 @@ def main():
     if not args.run_id:
         print(f"--run-id not given; using the newest one, {run_id!r}")
 
-    # What the run actually holds, which is what to plot when nothing is named.
-    # The dataset default is only a fallback for a results directory written
-    # before config.json, or one hand-populated with .h5 files.
+    # plot everything in the run if no name is given
     known = known_names(read_run_config(results_dir))
     names = args.name or known or [experiment_name(*experiment_key(DEFAULT_CFG))]
 
@@ -565,8 +415,7 @@ def main():
         plot_moves(runs_by_key,
                    os.path.join(out_dir, f"{name}_moves.png"), plt)
 
-        # _ordered groups by sampler and then MH -> DA -> FlatHINTS -> HINTS, so with
-        # cols=3 each sampler gets a row and a proposal keeps its column.
+        # one row per sampler
         panels = [(f"{sampler.upper()}-{proposal}", sampler,
                    runs_by_key[(sampler, proposal)])
                   for sampler, proposal in _ordered(runs_by_key)]
@@ -581,9 +430,7 @@ def main():
     if not plotted:
         raise SystemExit(f"nothing to plot in {results_dir}")
     if len(plotted) > 1:
-        # Every experiment's configurations in one grid: with the experiments
-        # in the rows this is the cross-setting comparison, which no per-name
-        # figure can show.
+        # all the experiments in one grid
         plot_move_outcomes(everything,
                            os.path.join(out_dir, "all_move_outcomes.png"), plt)
 

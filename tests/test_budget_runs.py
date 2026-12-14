@@ -1,8 +1,3 @@
-"""
-Runs given a budget of row reads must stop where the budget is reached, record
-at the row-read marks, and be the same chains a run set by iterations gives:
-the budget decides where a chain stops, never what it does before then.
-"""
 import os
 import sys
 
@@ -51,12 +46,11 @@ def test_mcmc_stops_at_the_budget_and_records_once_per_mark(proposal):
     reads, iters = out["row_reads"], out["iteration"]
     marks = sd.budget_marks(cfg(budget=budget, records=records))
 
-    # One record per mark, each at or past its mark, the columns being those
-    # of the records.
+    # one record per mark
     assert len(reads) == len(iters) == len(out["state_iters"]) == records
     assert np.array_equal(iters, out["state_iters"])
     assert np.all(reads >= marks) and np.all(np.diff(iters) >= 0)
-    # It stops at the iteration that reaches the budget, its last record.
+    # stops at the iteration that reaches the budget
     assert out["iterations"] == iters[-1] + 1
     assert 0 <= out["accepted_full"] <= out["full_evals"] <= out["iterations"]
 
@@ -68,14 +62,12 @@ def test_a_budget_run_is_the_same_chain_as_an_iteration_run():
     by_iters = sd.run_mcmc(cfg(iters=n, store_every=1))
     marks = sd.budget_marks(cfg(budget=budget, records=records))
     full = by_iters["row_reads"]
-    # The iteration-run reads the same rows, the budget run stopped at the
-    # first iteration to reach the budget, and each record is the first
-    # iteration to reach its mark.
+    # each record is the first iteration to reach its mark
     assert full[-1] >= budget and (n == 1 or full[-2] < budget)
     for it, reads, mark in zip(by_budget["iteration"], by_budget["row_reads"], marks):
         assert full[it] == reads >= mark
         assert it == 0 or full[it - 1] < mark
-    # And it holds the same tree at the end.
+    # both end with the same tree
     assert by_iters["n_nodes"][-1] == by_budget["n_nodes"][-1]
 
 
@@ -118,15 +110,12 @@ def test_the_analysis_reads_an_smc_budget_run():
 
 
 def test_a_chain_cut_short_by_its_iteration_cap_keeps_the_others_records(tmp_path):
-    """A budget-run chain that hits its iteration cap first has fewer records:
-    the evaluation pads its metrics with nan instead of cutting every chain to
-    it, and the analysis hands each chain back its own records."""
     import io
     import types
     from tqdm.auto import tqdm
     import evaluate_results as er
 
-    # Chain 1 stops on its cap after 3 of the 5 records.
+    # chain 1 stops after 3 of the 5 records
     lengths = (5, 3)
     evaluation = object.__new__(er.FileEvaluation)
     evaluation.path = str(tmp_path / "x.h5")
@@ -155,8 +144,7 @@ def test_a_chain_cut_short_by_its_iteration_cap_keeps_the_others_records(tmp_pat
     assert [len(m) for m in metrics] == list(lengths)
     assert not np.isnan(np.concatenate(metrics)).any()
 
-    # A file cut to the shortest chain, as the evaluation used to write, is
-    # refused rather than misread.
+    # a file cut to the shortest chain is refused
     np.savez(evaluation.out_path, iterations=np.arange(3), stride=1,
              test_log_loss=np.ones((2, 3)))
     with pytest.raises(SystemExit, match="--overwrite"):

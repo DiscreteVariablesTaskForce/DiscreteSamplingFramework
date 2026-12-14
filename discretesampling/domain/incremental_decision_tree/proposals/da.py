@@ -11,24 +11,8 @@ from discretesampling.domain.incremental_decision_tree.proposals.base import (
     IncrementalTreeProposalBase)
 
 
+# Delayed Acceptance: one move, screened on a subsample of the rows
 class DAProposal(IncrementalTreeProposalBase):
-    """
-    Delayed Acceptance proposal for the incremental decision tree domain.
-    Draw a subtree, draw a move inside it, apply it, and return the new tree
-    and the log proposal correction.
-    The move is screened using a surrogate target that is cheaper to evaluate than the full target.
-    If the move is rejected by the surrogate, the original tree is returned without evaluating the full target.
-
-    Parameters
-    ----------
-    target   : IncrementalTreeTarget
-        The target distribution to sample from.
-    ss_prop  : float, optional
-        Proportion of Data to subsample for surrogate. Default 0.1.
-    min_data : int, optional
-        Minimum Data to subsample for surrogate. Default None.
-    """
-
     def __init__(self, target, ss_prop=0.1, min_data=None):
         super().__init__()
         self.target = target
@@ -36,8 +20,7 @@ class DAProposal(IncrementalTreeProposalBase):
         self.ss_prop = float(ss_prop)
         self.min_data = int(min_data) if min_data is not None \
             else max(1, self.problem.n_rows // 10)
-        # With informed splits on all the rows (informed_rows = 0), score them on
-        # an ss_prop share of the node's rows, as many as the screen sees.
+        # informed_rows = 0: score the splits on a share ss_prop of the rows
         self.problem.informed_fraction = self.ss_prop
 
     def sample(self, x, rng=RNG(), target=None):
@@ -57,30 +40,20 @@ class DAProposal(IncrementalTreeProposalBase):
         prop_correction, prop_move = evaluate_subtree_move(
             x, ctx, move, node, leaf_rows[0] if move == "grow" else None, rng)
         if prop_correction <= BARRED:
-            # Dead already: the screen has nothing to screen.
             return self._stay(x, 'n_barred')
 
         m = subtree_size(ctx)
         if (n_rows < self.min_data
                 or block_count(m, self.ss_prop, self.min_data) == 1):
-            # No real subsample to screen on. With one block the "block" is
-            # every row, so the screen is the exact test minus the root term:
-            # it saves no full-data work and only rejects more, since
-            # min(1, a) * min(1, r) <= min(1, a * r). With too few rows under
-            # this node, a block of them says nothing. Either way skip the
-            # screen, as MCMC_DA's da_flag does, and let the weight update
-            # carry the whole move: with no screen the kernel is just q, so the
-            # correction is the plain proposal ratio.
+            # too few rows to screen, so the correction is the q ratio
             self.n_inner_moves += 1
             return self._finish(x, ctx, move, prop_move, subtree_root,
                                 0.0, prop_correction)
 
-        # One block, simulated rather than built: only its overlap with this
-        # node's rows is ever needed, and that is O(overlap) to draw.
+        # only the rows of the block under this node are drawn
         subset, leaf_pos = sample_partition_block(m, leaf_rows, rng,
                                                   self.ss_prop, self.min_data)
-        # Drawing a row into the block is assigning it a block, as the
-        # sweeps' labelling is.
+        # each row drawn counts as a label read
         self.problem.reads.n += len(subset)
         v_sub, v_sub_prime, _ = self.target.eval_subset(
             x, move, node, prop_move, subset, leaf_pos, leaves, n_rows)
@@ -91,9 +64,7 @@ class DAProposal(IncrementalTreeProposalBase):
             return self._stay(x, 'n_screened_out')
 
         self.n_inner_moves += 1
-        # The surrogate values ARE the two halves of the correction: for a
-        # pi-hat-reversible screen, L(x|x')/Q(x'|x) = pi-hat(x)/pi-hat(x').
-        # The q terms cancel and must not be added again here.
+        # the q terms cancel, leaving the surrogates
         return self._finish(x, ctx, move, prop_move, subtree_root,
                             v_sub_prime, v_sub)
 

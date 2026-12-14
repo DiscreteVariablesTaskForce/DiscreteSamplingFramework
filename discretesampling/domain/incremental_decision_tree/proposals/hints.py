@@ -16,37 +16,20 @@ from discretesampling.domain.incremental_decision_tree.diagnostics import (
     APPLIED, BARRED as BARRED_OUT, INADMISSIBLE, SCREENED_OUT, STAY)
 
 
+# a leaf's rows in units [lo, hi), built only when needed
 class BlockRows:
-    """
-    A leaf's rows in the unit blocks [lo, hi), not yet built.
-
-    A block state holds one of these, in place of an array, for every leaf no
-    move has touched since the top of the sweep: those rows are just the leaf's
-    rows in the particle, filtered by unit label, so there is nothing to work
-    out until something reads them. rows() builds them from the parent node's
-    rows -- itself built on demand -- and keeps them, so the copies of a state
-    that share a placeholder share the work, and siblings share their parent's.
-
-    The filter keeps the leaf's own row order, which is the order split() leaves
-    them in too, so a sweep sees exactly the rows it would have been handed.
-
-    Only valid during the sweep whose labels it reads: the next draw()
-    overwrites them. Block states never outlive their sweep -- the particle the
-    sweep returns is the original brought forward by replay, with real arrays.
-    """
     __slots__ = ('parent', 'lo', 'hi', 'pos', 'labels', 'reads', '_rows',
                  'bucketed', '_order', '_bounds', '_cum')
 
     def __init__(self, parent, lo, hi, pos, labels, reads, rows=None, bucketed=False):
         self.parent = parent
-        self.lo = lo            # minimum unit label in this leaf's block, inclusive
-        self.hi = hi            # maximum unit label in this leaf's block, exclusive
-        self.pos = pos          # the leaf's row in NestedBlocks' count table
+        self.lo = lo            # first unit in the block
+        self.hi = hi            # last unit + 1
+        self.pos = pos          # row in the count table
         self.labels = labels
-        self.reads = reads      # the RowReads building the rows is charged to
+        self.reads = reads      # row read counter
         self._rows = rows
-        # bucketed: build any block's rows from the leaf's rows sorted once by
-        # unit label (see _from_buckets) instead of filtering every level.
+        # bucketed: sort the rows by unit label once, instead of filtering at every level
         self.bucketed = bucketed
         self._order = None
         self._bounds = None
@@ -65,13 +48,6 @@ class BlockRows:
         return r
 
     def _from_buckets(self):
-        """
-        The rows in [lo, hi), from the leaf's rows at the top of the sweep
-        sorted once by unit label. A range of units is then a contiguous slice
-        of that order, and putting the slice back in position order gives
-        exactly the array the level-by-level filter gives, so the sweep is the
-        same; only the labels are read once per leaf rather than once per level.
-        """
         top = self.parent
         while top.parent is not None:
             top = top.parent
@@ -85,12 +61,6 @@ class BlockRows:
         return top._rows[np.sort(top._order[b[self.lo]:b[self.hi]])]
 
     def block_counts(self, y, num_classes):
-        """
-        The leaf's class counts in [lo, hi), for lazy_counts: from a table of
-        its counts in every unit, built the first time any of its blocks is
-        asked for (one read of each of its rows' class labels, on top of the
-        label reads of the buckets) and shared by every block of the sweep.
-        """
         top = self.parent if self.parent is not None else self
         while top.parent is not None:
             top = top.parent
@@ -111,22 +81,12 @@ class BlockRows:
         return counts
 
     def child(self, lo, hi):
-        """The same leaf's rows in the narrower range [lo, hi)."""
         return BlockRows(self, lo, hi, self.pos, self.labels, self.reads,
                          bucketed=self.bucketed)
 
 
+# leaf_idx of a block, which may hold BlockRows
 class LazyLeafIdx(dict):
-    """
-    A block state's leaf_idx: {leaf: rows}, where a leaf's value may still be a
-    BlockRows placeholder. Every read hands back the rows, building them if they
-    are not built yet, so the tree code never sees a placeholder.
-
-    Copying copies the placeholders, not the rows -- __iter__ is left alone so
-    that dict's own copy takes the raw values -- which is what lets a level hand
-    each child a state of its own without touching a row. sub() is the same for
-    make_context's slice of the mapping.
-    """
     __slots__ = ()
 
     def __getitem__(self, leaf):
@@ -155,18 +115,11 @@ class LazyLeafIdx(dict):
                             for leaf in leaves if leaf in self})
 
     def held(self, leaf):
-        """The stored value, placeholder or rows, without building anything."""
         return dict.__getitem__(self, leaf)
 
 
+# counts of a block, worked out only when needed
 class LazyCounts(dict):
-    """
-    A block state's counts for lazy_counts: {leaf: class counts}, where a
-    leaf's value may still be the BlockRows of its block, whose counts are only
-    worked out if something reads them (a prune adding two leaves' counts, or
-    a level's surrogate on the leaves its moves touched). Copies keep the
-    placeholders, as LazyLeafIdx's do.
-    """
     __slots__ = ('y', 'num_classes')
 
     def __init__(self, data, y, num_classes):
@@ -196,35 +149,8 @@ class LazyCounts(dict):
         return LazyCounts(self, self.y, self.num_classes)
 
 
+# random split of the rows into nested blocks
 class NestedBlocks:
-    """
-    One sweep's random split of the rows under the subtree root into nested
-    blocks, drawn afresh at the start of every sweep.
-
-    draw() splits the rows of I_rho(T) uniformly at random into U unit blocks
-    with draw_block_labels: by default it shuffles the rows, cuts them into U
-    blocks whose sizes differ by at most one and labels those blocks 0, ...,
-    U - 1 in a random order. With equal=False it gives each row an independent,
-    uniformly random unit-block label instead, so the blocks are only of
-    roughly equal size, at about a third of the cost per draw. A data node is
-    a contiguous range of labels, held as (lo, width): its rows are those whose
-    label lies in [lo, lo + width). The top of the hierarchy is (0, U), every
-    row under the subtree root, and a node's B children are the B equal
-    sub-ranges of its own range, so they nest by construction and each is a
-    uniform random subset of its parent's rows.
-
-    tabulate() then counts every (leaf, unit, class) once, so any node's counts
-    for a leaf, and how many rows the node holds in all, are differences of two
-    prefix sums; no level has to touch the rows to know them. The rows
-    themselves are only built for the leaves a move actually reads (BlockRows).
-
-    A new split is drawn for every sweep, as HINTS prescribes, so nothing here
-    outlives the sweep it was drawn for.
-
-    `reads` is the RowReads the labelling, the table and the rows built from it
-    are charged to: the problem's, for a proposal; a private one otherwise.
-    """
-
     def __init__(self, n_rows, y, equal=True, reads=None, bucketed=False, lazy=False,
                  fused=False):
         self.y = y
@@ -239,7 +165,6 @@ class NestedBlocks:
         self.reads = RowReads() if reads is None else reads
 
     def draw(self, rows, n_units, rng):
-        """Split `rows` uniformly at random into `n_units` unit blocks."""
         if self.lazy:
             self._draw_with_sizes(rows, n_units, rng)
         else:
@@ -248,11 +173,6 @@ class NestedBlocks:
         self.n_units = n_units
 
     def _draw_with_sizes(self, rows, n_units, rng):
-        """
-        draw_block_labels, with the same calls to the generator in the same
-        order, also keeping how many rows each unit got: with lazy_counts
-        there is no table to read the sizes off, and the shares f need them.
-        """
         U = n_units
         if self.equal:
             shuffled = rng.nprng.permutation(rows)
@@ -267,28 +187,16 @@ class NestedBlocks:
             sizes = np.bincount(drawn, minlength=U)
         self._total = np.concatenate([[0], np.cumsum(sizes)])
 
+    # class counts of every leaf in every unit
     def tabulate(self, leaf_rows, num_classes):
-        """
-        Class counts of every leaf in every unit block, as prefix sums over the
-        units, in one pass over the rows. Returns, for each leaf, the
-        placeholder for its rows at the top of the hierarchy.
-        """
         U, n_leaves = self.n_units, len(leaf_rows)
         if self.lazy:
-            # No table: a leaf's counts are worked out from its buckets only
-            # if a level reads them (BlockRows.block_counts).
+            # counts are worked out only when needed
             held = [BlockRows(None, 0, U, i, self.labels, self.reads, rows=r,
                               bucketed=True)
                     for i, r in enumerate(leaf_rows)]
             if self.fused:
-                # fused: each leaf's rows bucketed by unit label as the labels
-                # are drawn. draw() hands every row under the subtree root its
-                # label, one charged write each; a counting sort that drops the
-                # row into its (leaf, unit) bucket in that same pass needs
-                # nothing it does not already hold, so nothing more is charged.
-                # The buckets are exactly the ones _from_buckets would sort out
-                # later (reading every label a second time), so the sweep is
-                # the same.
+                # fused: sort the rows into units as the labels are drawn
                 for h in held:
                     lab = self.labels[h._rows]
                     h._order = np.argsort(lab, kind="stable")
@@ -296,7 +204,7 @@ class NestedBlocks:
             return held
         lens = np.fromiter(map(len, leaf_rows), np.intp, n_leaves)
         rows = np.concatenate(leaf_rows)
-        # Every row's block label and class label.
+        # block label and class label of every row
         self.reads.n += 2 * len(rows)
         key = np.repeat(np.arange(n_leaves), lens) * U + self.labels[rows]
         table = np.bincount(key * num_classes + self.y[rows],
@@ -304,48 +212,30 @@ class NestedBlocks:
         cum = np.zeros((n_leaves, U + 1, num_classes), dtype=table.dtype)
         np.cumsum(table.reshape(n_leaves, U, num_classes), axis=1, out=cum[:, 1:])
         self._cum = cum
-        # Rows in units [0, u), summed over every leaf and class.
+        # rows in units [0, u)
         self._total = cum.sum(axis=(0, 2))
         return [BlockRows(None, 0, U, i, self.labels, self.reads, rows=r,
                           bucketed=self.bucketed)
                 for i, r in enumerate(leaf_rows)]
 
     def counts(self, pos, lo, hi):
-        """(len(pos), K) class counts of the tabulated leaves `pos` in units
-        [lo, hi). Read-only, like split()'s."""
         counts = self._cum[pos, hi] - self._cum[pos, lo]
         counts.flags.writeable = False
         return counts
 
+    # share of the rows in units [lo, hi)
     def share(self, lo, hi):
-        """
-        Fraction of the rows under the subtree root that fell into units
-        [lo, hi). With i.i.d. labels this is only (hi - lo) / U on average.
-        """
         return float(self._total[hi] - self._total[lo]) / float(self._total[-1])
 
     def ranges(self, lo, width, branching):
-        """The B child ranges of (lo, width), as (lo, width) pairs."""
         child = width // branching
         return [(lo + j * child, child) for j in range(branching)]
 
     def order(self, branching, rng):
-        """
-        A uniform permutation to visit a node's children in: the path
-        correction needs a sweep and its reverse to be equally likely.
-        """
         return rng.nprng.permutation(branching)
 
     def split(self, rows, lo, width, branching, num_classes):
-        """
-        One leaf's rows and class counts in each of the B children of the data
-        node (lo, width), as [(rows, counts)] in range order. `rows` must lie in
-        that node, which holds for every leaf of a state restricted to it.
-
-        Only the leaves a move has rewritten mid-sweep come through here; every
-        other leaf is read off the table and left as a placeholder.
-        """
-        # Every row's block label and class label.
+        # block label and class label of every row
         self.reads.n += 2 * len(rows)
         child = (self.labels[rows] - lo) // (width // branching)
         sizes = np.bincount(child, minlength=branching)
@@ -353,77 +243,15 @@ class NestedBlocks:
                              minlength=branching * num_classes)
         counts = counts.reshape(branching, num_classes)
         counts.flags.writeable = False
-        # A uint8 key lets numpy's stable sort run as a radix sort, in one pass.
+        # uint8 keys sort faster
         key = child.astype(np.uint8) if branching < 256 else child
         pieces = np.split(rows[np.argsort(key, kind="stable")],
                           np.cumsum(sizes)[:-1])
         return list(zip(pieces, counts))
 
 
+# HINTS: a sweep over nested blocks of rows, with an accept/reject step at every level
 class HINTSProposal(IncrementalTreeProposalBase):
-    """
-    Hierarchical HINTS for the incremental decision tree domain: the nested
-    version of FlatHINTSProposal, over L levels of nested blocks rather than one
-    flat sweep of B blocks.
-
-    Parameters
-    ----------
-    target    : IncrementalTreeTarget
-        The target distribution to sample from.
-    ss_prop   : float, optional
-        Approximate fraction of the rows in a primitive block, so the total
-        number of primitive blocks is about 1/ss_prop. Default 0.1.
-    min_data  : int, optional
-        Minimum number of rows per primitive block. Default n_rows // 10.
-    levels    : int, optional
-        Number of data levels below the top. 2 means top -> B blocks -> B*B
-        blocks, with the moves proposed in the B*B primitive blocks. Reduced
-        automatically when the subtree has too few rows to split that far.
-        Default 2.
-    branching : int, optional
-        Children per data node. Default: whatever makes the primitive blocks
-        come out at about `ss_prop` of the rows.
-    hierarchy : sequence of int, optional
-        The whole hierarchy in Chapter 2's notation [m_0, m_1, ..., m_H]: m_0
-        blocks of ss_prop of the rows at each unit vertex, and branch factor
-        m_h at level h, counted up from the unit vertices, so [1,2,4] is four
-        vertices under the top, each with two unit vertices of one block, and
-        [4,2] is two unit vertices of four blocks each. Replaces `levels` and
-        `branching`, which must then be left unset, and ss_prop must be
-        1 / (m_0 m_1 ... m_H). On a subtree too small for every unit vertex to
-        hold min_data rows, the unit vertices take in the level below them
-        (m_1 is dropped first, then m_2, ...) until they can.
-    bucket_rows : bool, optional
-        Build a leaf's rows in a block from its rows sorted once by unit label
-        (True) rather than by filtering the labels again at every level (False,
-        the default). The sweep is exactly the same; only fewer labels are read.
-    lazy_counts : bool, optional
-        Work out a leaf's class counts in a block only when a level reads
-        them, and give each level its surrogate's change over the leaves its
-        moves touched, rather than tabulating every leaf in every unit and
-        summing every leaf at every level (implies bucket_rows). Leaves no
-        move touches add the same to a level's surrogate before and after, so
-        the acceptance probabilities are the same; only the floating-point
-        rounding of the sums differs.
-    fused_buckets : bool, optional
-        With lazy_counts (which it implies), bucket each leaf's rows by unit
-        label in the same pass that draws the labels, rather than reading every
-        label back later to sort them. The sweep is exactly the same; only the
-        second read of each label is saved.
-    temper : bool, optional
-        Temper each vertex's surrogate by its share f of the rows (True, the
-        default), or use the scaled surrogate at full strength (False). Both
-        keep the sampler exact.
-    equal_blocks : bool, optional
-        Cut the rows into unit blocks of equal size, labelled in a random order
-        (True), or give every row an independent, uniformly random unit-block
-        label (False), which costs about a third as much per draw but gives
-        blocks of binomial size. Default True.
-
-    The rows under the subtree root are split into blocks afresh at the start
-    of every sweep (NestedBlocks), as HINTS prescribes.
-    """
-
     def __init__(self, target, ss_prop=0.1, min_data=None, levels=None,
                  branching=None, equal_blocks=True, hierarchy=None, temper=True,
                  bucket_rows=False, lazy_counts=False, fused_buckets=False):
@@ -433,10 +261,7 @@ class HINTSProposal(IncrementalTreeProposalBase):
         self.ss_prop = float(ss_prop)
         self.min_data = int(min_data) if min_data is not None \
             else max(1, self.problem.n_rows // 10)
-        # Each vertex's surrogate is its share f of the rows' scaled log
-        # posterior times f (tempered, the default), or the scaled log
-        # posterior itself (temper=False, as in Chapter 2). Either is a valid
-        # surrogate: the path correction makes the sweep exact for any.
+        # temper: scale the surrogate by its share of the rows
         self.temper = bool(temper)
         self.hierarchy = None if hierarchy is None else tuple(int(m) for m in hierarchy)
         if self.hierarchy is not None:
@@ -453,17 +278,12 @@ class HINTSProposal(IncrementalTreeProposalBase):
             levels = len(self.hierarchy) - 1
         self.levels = 2 if levels is None else int(levels)
         self.branching = None if branching is None else int(branching)
-        # Refused rather than clamped: a value quietly moved to the nearest
-        # legal one is a run that reports settings it did not use.
         if self.levels < 0:
             raise ValueError(f"levels must be >= 0, got {levels}")
         if self.branching is not None and self.branching < 2:
             raise ValueError(f"branching must be >= 2 (or None to derive it), "
                              f"got {branching}")
 
-        # Holds each sweep's split of the rows under the subtree root; a new
-        # split is drawn into it at the start of every sweep that has more
-        # than one block.
         self.lazy_counts = bool(lazy_counts) or bool(fused_buckets)
         self.blocks = NestedBlocks(self.problem.n_rows, self.problem.y,
                                    equal=equal_blocks, reads=self.problem.reads,
@@ -473,20 +293,12 @@ class HINTSProposal(IncrementalTreeProposalBase):
         self.n_blocks_total = 0
         self.n_level_accepts = 0
         self.n_level_rejects = 0
-        # This sweep's shape, fixed in _sample before the recursion starts: the
-        # branching factor has to be the same on the reverse path, so it cannot
-        # be read off a state the sweep is changing. _factors holds the branch
-        # factor of each level, the top level's first; _levels and _branching
-        # describe it when every level has the same factor (else _branching 0).
+        # branching of each level in this sweep, top level first
         self._factors = ()
         self._levels = 0
         self._branching = 0
-        # Assert after every applied primitive move that every leaf under the
-        # subtree root still meets min_samples_leaf on the full rows, and that
-        # the full map matches the tree. Off in production; the tests turn it on.
+        # check the tree after every move, for the tests
         self.validate_intermediate = False
-
-    # ------------------- instrumentation ------------------- #
 
     def reset_counters(self):
         super().reset_counters()
@@ -501,8 +313,6 @@ class HINTSProposal(IncrementalTreeProposalBase):
         out['level_rejects'] = self.n_level_rejects
         return out
 
-    # ------------------- the sweep ------------------- #
-
     def sample(self, x, rng=RNG(), target=None):
         return self._timed(self._sample, x, rng)
 
@@ -516,9 +326,7 @@ class HINTSProposal(IncrementalTreeProposalBase):
         self.n_blocks_total += n_units
 
         if not self._factors:
-            # Too few rows to split: the top level is primitive, at f = 1, where
-            # the surrogate is the target, so the outer accept only sees the
-            # root-draw term.
+            # too few rows to split
             state_new = x.deep_copy()
             new_ctx = make_context(state_new, ctx.root)
             pi_in = self._log_pi(state_new, ctx.root, 1.0)
@@ -529,49 +337,29 @@ class HINTSProposal(IncrementalTreeProposalBase):
             pi_out = self._log_pi(state_new, ctx.root, 1.0)
             return self._finish_sweep(x, state_new, subtree_root, pi_out, pi_in)
 
-        # A fresh random split of the rows under the subtree root, into one
-        # unit block per unit vertex.
+        # new random blocks for every sweep
         self.blocks.draw(np.concatenate(list(ctx.leaf_idx.values())), n_units, rng)
 
         forward, reverse, applied = self._children(
             x, ctx, dict(ctx.leaf_idx), rng, 0, n_units, 0)
         if not applied:
             return self._finish_sweep(x, x, subtree_root, 0.0, 0.0)
-        # The top level holds every row, so this is where the sweep's moves are
-        # finally paid for on all of them.
+        # apply the sweep's moves to the full tree
         state_new = self._replayed(x, ctx.root, applied)
         return self._finish_sweep(x, state_new, subtree_root, forward, reverse)
 
+    # branching of each level, for a subtree that splits into about total blocks
     def _sweep_factors(self, total):
-        """
-        The branch factor of each level of this sweep's hierarchy, the top
-        level's first, for a subtree that splits into about `total` blocks of
-        at least min_data rows; () for a sweep too small to split at all.
-        """
         if self.hierarchy is None:
             levels, branching = self._shape(total)
             return (branching,) * levels
-        factors = list(self.hierarchy[1:])  # the unit vertices' parents first
+        factors = list(self.hierarchy[1:])  # from the units up
         while factors and math.prod(factors) > total:
-            # Too many unit vertices for their rows: each unit vertex takes in
-            # the level below it, so it is a level that goes, never a block
-            # that starves.
+            # too many unit blocks, so drop a level
             factors.pop(0)
         return tuple(reversed(factors))
 
     def _shape(self, total):
-        """
-        (levels, branching) for a sweep whose subtree splits into about `total`
-        primitive blocks. Levels are dropped rather than blocks when the subtree
-        is too small to feed them: a level with one child adds an accept step
-        that can only agree with the child below it, and charges a pass over
-        its own rows for the privilege.
-
-        With a fixed branching factor the test is against that factor, not 2:
-        otherwise a wide hierarchy (8 x 8, say) would keep all of its unit
-        blocks on a subtree that can only feed a few, and its blocks would hold
-        fewer than min_data rows, some of them none.
-        """
         levels = self.levels
         smallest = self.branching if self.branching is not None else 2
         while levels > 0 and smallest ** levels > total:
@@ -582,19 +370,8 @@ class HINTSProposal(IncrementalTreeProposalBase):
             return levels, self.branching
         return levels, max(2, int(total ** (1.0 / levels)))
 
+    # run one node of the hierarchy on its own rows
     def _node(self, state, ctx, full, rng, lo, width, depth):
-        """
-        Run one data node's kernel on `state`, which already holds that node's
-        rows and no others; `full` is the full rows of its leaves under the
-        subtree root.
-
-        Returns (pi_in, pi_out, applied): this node's own surrogate at the
-        states it started and ended on -- the two halves of the term its parent
-        adds to the path correction -- and the moves it settled on, as the
-        (move, prop_move, full_after) triples any state of the same topology
-        can be brought forward by. A node that rejects returns no moves and two
-        equal densities, so it contributes nothing to its parent's correction.
-        """
         f = self.blocks.share(lo, lo + width)
         if f == 0.0:
             return 0.0, 0.0, ()
@@ -615,10 +392,7 @@ class HINTSProposal(IncrementalTreeProposalBase):
 
         new = self._replayed(state, ctx.root, applied)
         pi_out = self._log_pi(new, ctx.root, f)
-        # The HINTS path correction: what this node's own rows make of the
-        # composite move, less what each child already charged for its part of
-        # it. The children's terms are what stops a move that only its own
-        # block liked from being waved through here.
+        # accept/reject the children's moves on this node's rows
         log_accept = min(0.0, (pi_out - pi_in) - (forward - reverse))
         if rng.random() < math.exp(log_accept):
             self.n_level_accepts += 1
@@ -626,15 +400,8 @@ class HINTSProposal(IncrementalTreeProposalBase):
         self.n_level_rejects += 1
         return pi_in, pi_in, ()
 
+    # _node, working out only the change in the surrogate
     def _node_lazy(self, state, ctx, full, rng, lo, width, depth, f):
-        """
-        _node for lazy_counts. Only the change in a level's surrogate is ever
-        used (by its own accept step and, through the children's terms, by the
-        level above), so a node reports (0, change) for what it did: the unit
-        vertex the change its screen already worked out, and a level the
-        change over the leaves below the nodes its moves touched, every other
-        leaf adding the same before and after.
-        """
         if depth >= len(self._factors):
             applied = self._primitive(state, ctx, full, rng, f)
             if not applied:
@@ -656,11 +423,6 @@ class HINTSProposal(IncrementalTreeProposalBase):
         return 0.0, 0.0, ()
 
     def _surrogate_change(self, old, new, root, applied, f):
-        """
-        _log_pi(new) - _log_pi(old), summing the leaf likelihoods only over
-        the leaves below the nodes the moves were made at: the rest are the
-        same leaves with the same rows in both, so they cancel exactly.
-        """
         moved = {int(prop['node']) for _, prop, _ in applied}
 
         def touched(state):
@@ -681,7 +443,6 @@ class HINTSProposal(IncrementalTreeProposalBase):
         return (f if self.temper else 1.0) * value
 
     def _prior_pi(self, state, root):
-        """The prior part of _log_pi: no rows read."""
         problem = self.problem
         m = state.nodes
         lp_vals = problem.lp_vals
@@ -699,25 +460,8 @@ class HINTSProposal(IncrementalTreeProposalBase):
         return (self.target.log_prior(n_nodes, n_nodes + 1)
                 + splits + n_internal * problem.lp_feats)
 
+    # visit the children in a random order
     def _children(self, state, ctx, full, rng, lo, width, depth):
-        """
-        Run this node's B children in a random order, each starting from where
-        the last one stopped. Returns the two halves of the path correction and
-        the moves the children settled on, in the order they were applied.
-
-        Every child starts from `state` -- this node's entry state, which does
-        not change here -- restricted to its own block, and is then brought
-        forward by replaying whatever the earlier children did, along with the
-        full map the last of those moves left. A child's rows are only ever
-        touched by the moves that are actually applied, so the hand-off from
-        one sibling to the next costs the moves, not the node's rows.
-
-        Nor is a leaf's share of the rows split out here. A leaf no move has
-        touched keeps its rows in the particle, so its counts in each child come
-        off the table the top level built, and its rows are a placeholder that
-        is only filled in if a move reads it. Only leaves a move has rewritten
-        mid-sweep hold real arrays, and only those are split.
-        """
         B, K = self._factors[depth], self.problem.num_classes
         ranges = self.blocks.ranges(lo, width, B)
         order = self.blocks.order(B, rng)
@@ -738,7 +482,6 @@ class HINTSProposal(IncrementalTreeProposalBase):
             child_hi = child_lo + child_width
             piece = [None] * len(held)
             if lazy:
-                # The block's rows stand in for its counts too (LazyCounts).
                 for i in untouched:
                     c = held[i].child(child_lo, child_hi)
                     piece[i] = (c, c)
@@ -761,30 +504,15 @@ class HINTSProposal(IncrementalTreeProposalBase):
             pi_in, pi_out, child_applied = self._node(
                 child, child_ctx, child_full, rng, child_lo, child_width,
                 depth + 1)
-            # Proposal terms cancel and must not be added: a child's kernel is
-            # reversible for its own surrogate, so Q(y->x)/Q(x->y) is exactly
-            # pi_c(x)/pi_c(y). The surrogate differs from child to child, so
-            # these accumulate rather than telescope.
+            # the q terms cancel, leaving the surrogates of each child
             forward += pi_out
             reverse += pi_in
             applied.extend(child_applied)
         return forward, reverse, applied
 
+    # one Metropolis-Hastings step on a unit block
     def _primitive(self, state, ctx, full, rng, f):
-        """
-        One Metropolis-Hastings step against this block's surrogate, applied in
-        place to `state` -- which is this proposal's own copy and holds only
-        this block's rows. Admissibility is judged on `full`, the surrogate on
-        the block's rows. Returns [(move, prop_move, full_after)] if the move
-        was kept, else [].
-
-        The accepted delta is built from the move here and the density it
-        belongs to is summed over the whole subtree in _log_pi. They have to be
-        the same function of the state, or the level above subtracts something
-        this one never charged.
-        """
-        # The same tree, seen through the full rows: select_move's size test
-        # for a grow or change reads the row counts out of the context.
+        # the same tree with all the rows
         full_ctx = SubtreeContext(ctx.root, ctx.nodes, ctx.terminal_nodes,
                                   ctx.leaves, full)
         move, node = select_move(state, full_ctx, rng)
@@ -795,8 +523,7 @@ class HINTSProposal(IncrementalTreeProposalBase):
         leaves = subtree_leaves(state, ctx, node)
         full_rows = [full[leaf] for leaf in leaves]
         n_rows = sum(len(rows) for rows in full_rows)
-        # The leaf's full rows for a grow, so min_samples_leaf is tested on the
-        # proposed tree rather than on this block's share of it.
+        # use all of the leaf's rows to check min_samples_leaf
         prop_correction, prop_move = evaluate_subtree_move(
             state, ctx, move, node, full_rows[0] if move == "grow" else None, rng)
         if prop_correction <= BARRED:
@@ -807,13 +534,12 @@ class HINTSProposal(IncrementalTreeProposalBase):
         subset, leaf_pos = grouped_rows([ctx.leaf_idx[leaf] for leaf in leaves])
         n_sub = len(subset)
         if n_sub == 0:
-            # No row of this block reaches the node: nothing to judge it on.
+            # no rows reach the node
             self.n_screened_out += 1
             self._log(move, node, n_rows, SCREENED_OUT, 0)
             return []
 
-        # eval_move returns the scaled surrogate's two values, prior included;
-        # tempering is the factor f on their difference.
+        # tempering scales the difference by f
         v, v_prime = self.target.eval_move(state, move, node, prop_move,
                                            subset, leaf_pos, leaves, 1.0 / f)
         delta = (f if self.temper else 1.0) * (v_prime - v)
@@ -823,8 +549,7 @@ class HINTSProposal(IncrementalTreeProposalBase):
             self._log(move, node, n_rows, SCREENED_OUT, n_sub, delta)
             return []
 
-        # A grow's split was tested in evaluate_subtree_move and a prune of an
-        # admissible tree is admissible, so only a change is left to check.
+        # only a change can make a leaf too small
         if move == "change":
             partition = change_partition(state, node, prop_move['feat'],
                                          prop_move['thr'], np.concatenate(full_rows))
@@ -840,9 +565,7 @@ class HINTSProposal(IncrementalTreeProposalBase):
         elif move == "change":
             full_after.update(partition)
 
-        # The plain move: the split mask and partition above are over the full
-        # rows, and this state holds only the block's. A level replays it onto
-        # other rows, which have to be split and routed themselves.
+        # the move without its split of the rows, to repeat on other rows
         plain = {'node': node, 'feat': prop_move['feat'], 'thr': prop_move['thr']}
         apply_subtree_proposal(state, ctx, move, plain)
 
@@ -878,18 +601,8 @@ class HINTSProposal(IncrementalTreeProposalBase):
                 f"{move} at node {node}: leaves {starved} under {root} hold fewer "
                 f"than min_samples_leaf rows.")
 
-    # ------------------- states restricted to a data node ------------------- #
-
+    # copy of a tree with only one block's rows
     def _restricted(self, base, base_leaves, pieces):
-        """
-        A private copy of `base` holding one block's rows: `pieces[i]` is the
-        (rows, counts) of `base_leaves[i]` in that block, the rows either an
-        array or a BlockRows placeholder.
-
-        Restriction commutes with every move -- a row's leaf is decided by the
-        splits above it and not by which block it is in -- so the leaves come
-        straight from `base`'s own leaves, sliced. No row is routed here.
-        """
         new = base.deep_copy()
         leaf_idx = new.leaf_idx
         if type(leaf_idx) is not LazyLeafIdx:
@@ -902,40 +615,18 @@ class HINTSProposal(IncrementalTreeProposalBase):
             dict.__setitem__(counts_map, leaf, counts)
         return new
 
+    # repeat moves that were accepted on another set of rows
     def _replay(self, state, ctx, applied):
-        """
-        Bring `state` forward by moves settled elsewhere in the sweep, in the
-        order they were applied.
-
-        The moves land on the same nodes and make the same new ones: node ids
-        are handed out in order from a counter `state` shares with the state
-        the moves were drawn on, and the sequence replayed here is the sequence
-        that was applied there.
-        """
         for move, prop_move, _ in applied:
             apply_subtree_proposal(state, ctx, move, prop_move)
 
     def _replayed(self, base, root, applied):
-        """
-        A copy of `base` brought forward by `applied` -- the composite move a
-        level's children built, paid for on the rows of the level above them.
-
-        At the top level `base` is the particle itself, so this is the copy the
-        sampler gets back.
-        """
         new = base.deep_copy()
         self._replay(new, make_context(new, root), applied)
         return new
 
-    # ------------------- the tempered surrogate ------------------- #
-
+    # surrogate log density of a tree on a node's rows
     def _log_pi(self, state, root, f):
-        """
-        This data node's surrogate log-density of `state`, up to a constant that
-        is the same for every state the node sees -- the leaves outside the
-        subtree, which no move touches. Only differences within one level are
-        ever taken, so the constant cancels wherever this is used.
-        """
         target, problem = self.target, self.problem
         m = state.nodes
         lp_vals = problem.lp_vals
@@ -951,9 +642,7 @@ class HINTSProposal(IncrementalTreeProposalBase):
             stack.append(int(row[1]))
             stack.append(int(row[2]))
 
-        # A binary tree's leaves are its internal nodes plus one, so the whole
-        # tree's shape prior is read off the node count without touching
-        # leaf_idx -- which holds this node's restricted rows, not the tree's.
+        # one more leaf than internal nodes
         n_nodes = len(state.tree)
         value = (target.log_prior(n_nodes, n_nodes + 1)
                  + splits + n_internal * problem.lp_feats)

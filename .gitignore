@@ -1,19 +1,4 @@
 __pycache__/
 */__pycache__/
 *.pyc
-*.png
-*.h5
-*.npz
-*.json
-*.prof
-*.callgrind
-*.log
-*.tex
-*.pdf
 *.egg-info/
-auxiliary/
-Datasets/
-profiles/
-
-# SLURM job logs
-logs/

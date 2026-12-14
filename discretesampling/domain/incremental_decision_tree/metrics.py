@@ -2,28 +2,11 @@ import numpy as np
 
 
 def _alpha_of(state):
-    """
-    The Dirichlet-Multinomial concentration behind a state.
-
-    A live IncBDTree reaches it through the problem it was built from. A state
-    read back off disk (states.TreeStoreView) has no problem to consult -- the
-    training data is not part of what was stored -- so it carries alpha itself.
-    """
     problem = getattr(state, 'problem', None)
     return problem.alpha if problem is not None else state.alpha
 
 
 def route_rows(rows, X):
-    """
-    The leaf id each row of X reaches, for a tree given as its
-    [id, left, right, feat, thr, depth] rows alone.
-
-    IncBDTree.route is this same walk over a live tree; this is the version a
-    stored state can run, holding only the rows. Routed a node at a time rather
-    than a row at a time: every row visits the same nodes either way, but the
-    comparison at each node is one numpy operation over the rows that reached
-    it instead of a Python loop over rows.
-    """
     X = np.asarray(X)
     rows = np.asarray(rows, dtype=np.float64).reshape(-1, 6)
     node_map = {int(r[0]): r for r in rows}
@@ -34,7 +17,7 @@ def route_rows(rows, X):
         if idx.size == 0:
             continue
         row = node_map.get(nid)
-        if row is None:                     # a leaf: these rows stop here
+        if row is None:                     # a leaf
             out[idx] = nid
             continue
         go_left = X[idx, int(row[3])] < row[4]
@@ -44,12 +27,10 @@ def route_rows(rows, X):
 
 
 def _sorted_leaf_counts(state):
-    """(leaf ids, (n_leaves, K) float64 class counts), sorted by leaf id."""
     counts = state.counts
     ids = getattr(counts, 'ids', None)
     if ids is not None:
-        # A stored state keeps its leaf ids sorted alongside the counts block,
-        # so neither the per-leaf lookup nor the sort below is needed.
+        # already sorted
         return ids, np.asarray(counts.block, dtype=np.float64)
     ids = np.fromiter(counts.keys(), dtype=np.int64, count=len(counts))
     block = np.stack([counts[leaf] for leaf in ids]).astype(np.float64)
@@ -58,13 +39,6 @@ def _sorted_leaf_counts(state):
 
 
 def leaf_class_probs(state):
-    """
-    Class probabilities for each leaf, as a 2D array of shape (n_leaves, K).
-    The rows are in the order of the leaf IDs.
-    The columns are in the order of the class labels, 0,...,K-1.
-    The probabilities are computed from the counts in the state,
-    with a Dirichlet prior given by the problem's alpha parameter.
-    """
     ids, block = _sorted_leaf_counts(state)
     block = block + _alpha_of(state)
     block /= block.sum(axis=1, keepdims=True)
@@ -72,10 +46,6 @@ def leaf_class_probs(state):
 
 
 def predict_proba(state, X):
-    """
-    Class probabilities for each row in X,
-    as a 2D array of shape (n_rows, K).
-    """
     ids, block = leaf_class_probs(state)
     leaf_of_row = state.route(X)
     pos = np.searchsorted(ids, leaf_of_row)
@@ -83,11 +53,6 @@ def predict_proba(state, X):
 
 
 def ensemble_predict_proba(states, X, weights=None):
-    """
-    Class probabilities for each row in X,
-    over all tree particles at the current time,
-    averaged over the particle weights if provided.
-    """
     states = list(states)
     if not states:
         raise ValueError("no states to predict from")
@@ -110,10 +75,6 @@ def ensemble_predict_proba(states, X, weights=None):
 
 
 def predict(states, X, weights=None):
-    """
-    Returns the maximum a posteriori class label
-    from ensemble_predict_proba(states, X, weights).
-    """
     return np.argmax(ensemble_predict_proba(states, X, weights), axis=1)
 
 
@@ -122,22 +83,12 @@ def accuracy(y_true, y_pred):
 
 
 def tree_sizes(states):
-    """Node count per tree -- the marginal the distributional tests compare."""
     return np.array([len(s.tree) for s in states], dtype=np.int64)
 
 
-# ------------------- classification metrics ------------------- #
-#
-# Written against numpy rather than sklearn.metrics because they are called
-# once per sampler iteration: on a run of any length the per-call overhead of
-# the sklearn entry points, which validate and re-derive the label set every
-# time, costs more than the arithmetic. The label set is fixed by the problem,
-# so it is passed in as num_classes instead of rediscovered.
+# faster than sklearn.metrics when called every iteration
 
 def confusion_matrix(y_true, y_pred, num_classes=None):
-    """
-    Rows are true classes, columns predicted, as a (K, K) integer array.
-    """
     y_true = np.asarray(y_true, dtype=np.int64)
     y_pred = np.asarray(y_pred, dtype=np.int64)
     if num_classes is None:
@@ -148,18 +99,12 @@ def confusion_matrix(y_true, y_pred, num_classes=None):
 
 
 def _safe_divide(num, den):
-    """num/den, defining 0/0 as 0 -- a class with no predictions has no
-    precision and a class with no support has no recall, and neither is a
-    reason to put a nan through the rest of a run's statistics."""
     out = np.zeros(len(num), dtype=np.float64)
     np.divide(num, den, out=out, where=den > 0)
     return out
 
 
 def precision_recall_f1(cm):
-    """
-    Per-class precision, recall and F1, read off a confusion matrix.
-    """
     tp = np.diag(cm).astype(np.float64)
     precision = _safe_divide(tp, cm.sum(axis=0).astype(np.float64))
     recall = _safe_divide(tp, cm.sum(axis=1).astype(np.float64))
@@ -167,12 +112,8 @@ def precision_recall_f1(cm):
     return precision, recall, f1
 
 
+# mean recall of the classes present in y_true
 def balanced_accuracy(cm):
-    """
-    Mean recall over the classes that appear in y_true. Classes with no support
-    are left out rather than counted as zero, which would otherwise make the
-    figure depend on how many classes the problem declares.
-    """
     support = cm.sum(axis=1)
     present = support > 0
     if not present.any():
@@ -185,36 +126,18 @@ _PROB_FLOOR = 1e-15
 
 
 def log_loss(y_true, proba, eps=_PROB_FLOOR):
-    """
-    Mean negative log probability of the true class. Unlike accuracy this reads
-    the whole predictive distribution, so it separates a sampler that is right
-    for the right reasons from one that is right and unsure.
-    """
     y_true = np.asarray(y_true, dtype=np.int64)
     p = proba[np.arange(len(y_true)), y_true]
     return float(-np.mean(np.log(np.clip(p, eps, 1.0))))
 
 
 def brier_score(y_true, proba):
-    """
-    Mean squared error of the predicted distribution against the one-hot truth,
-    summed over classes. Bounded, unlike log_loss, so it survives a sampler that
-    puts zero mass on an observed class.
-    """
     y_true = np.asarray(y_true, dtype=np.int64)
     sq = np.sum(proba * proba, axis=1)
     return float(np.mean(sq - 2.0 * proba[np.arange(len(y_true)), y_true] + 1.0))
 
 
 def classification_metrics(y_true, proba, num_classes=None, prefix=""):
-    """
-    Every scalar metric for one prediction, from a single predict_proba pass.
-
-    Returns a flat dict, so a per-iteration record is one call and the caller
-    can stack the results straight into columns. `prefix` names the split, e.g.
-    prefix="test_" gives test_accuracy, test_log_loss, and so on. The confusion
-    matrix is returned under prefix + "confusion" alongside the scalars.
-    """
     y_true = np.asarray(y_true, dtype=np.int64)
     y_pred = np.argmax(proba, axis=1)
     if num_classes is None:
@@ -225,8 +148,6 @@ def classification_metrics(y_true, proba, num_classes=None, prefix=""):
 
 
 def _metrics_from(cm, log_loss_value, brier_value, prefix):
-    """The flat metrics dict, given the confusion matrix and the two metrics
-    that read the probabilities rather than only the predicted labels."""
     precision, recall, f1 = precision_recall_f1(cm)
     support = cm.sum(axis=1) > 0
     return {
@@ -241,20 +162,9 @@ def _metrics_from(cm, log_loss_value, brier_value, prefix):
     }
 
 
-# ------------------- per-tree metrics, and their weighted mean ------------------- #
-#
-# Every row reaching a leaf gets that leaf's predictive distribution, so a
-# tree's metrics on a set of rows depend only on how many rows of each class
-# reach each leaf. Scoring those (n_leaves, K) tallies is exact and skips the
-# (n_rows, K) probability matrix; on the rows a tree was fitted to, the tallies
-# are its stored leaf counts, and nothing needs routing at all.
+# metrics from the number of rows of each class in each leaf
 
 def _leaf_metrics(probs, tallies, prefix):
-    """
-    classification_metrics from `probs`, each leaf's (n_leaves, K) predictive
-    distribution, and `tallies`, the (n_leaves, K) count of rows of each true
-    class that reached it.
-    """
     tallies = np.asarray(tallies, dtype=np.int64)
     K = probs.shape[1]
     cm = tallies.T @ np.eye(K, dtype=np.int64)[np.argmax(probs, axis=1)]
@@ -268,11 +178,6 @@ def _leaf_metrics(probs, tallies, prefix):
 
 
 def leaf_tallies(state, X, y):
-    """
-    (n_leaves, K) counts of the rows of (X, y) reaching each leaf, by true
-    class, in the leaf-id order of leaf_class_probs. On the data the tree was
-    fitted to, these are its leaf counts.
-    """
     ids, counts = _sorted_leaf_counts(state)
     L, K = counts.shape
     pos = np.searchsorted(ids, state.route(X))
@@ -281,28 +186,17 @@ def leaf_tallies(state, X, y):
 
 
 def state_metrics(state, X, y, prefix=""):
-    """classification_metrics for one tree on (X, y)."""
     _, probs = leaf_class_probs(state)
     return _leaf_metrics(probs, leaf_tallies(state, X, y), prefix)
 
 
 def fitted_metrics(state, prefix=""):
-    """
-    classification_metrics for one tree on the data it was fitted to, read off
-    its leaf counts without routing anything: state_metrics(state, X_fit,
-    y_fit) up to float rounding, at O(n_leaves x K) rather than O(n_rows x depth).
-    """
     _, probs = leaf_class_probs(state)
     _, counts = _sorted_leaf_counts(state)
     return _leaf_metrics(probs, counts, prefix)
 
 
 def weighted_mean(metrics, weights):
-    """
-    Key-by-key weighted mean of per-tree metric dicts, for linear-scale weights
-    summing to one. Scalars come back as floats, and the confusion matrix as
-    the expected (K, K) confusion matrix.
-    """
     w = np.asarray(weights, dtype=np.float64)
     out = {}
     for key in metrics[0]:
@@ -312,18 +206,8 @@ def weighted_mean(metrics, weights):
     return out
 
 
+# weighted mean of each tree's own metrics
 def evaluate(states, X, y, weights=None, prefix=""):
-    """
-    The weighted mean of each state's own metrics -- one MCMC state, or a
-    weighted SMC particle set. `weights` are on the linear scale and are
-    normalised here; leave them out for an equally weighted set.
-
-    This is E_pi[metric], the posterior expectation of each metric, not a
-    metric read off the pi-averaged predictive distribution
-    (ensemble_predict_proba) -- the two differ in general, since e.g. the
-    argmax of an average isn't the average of the argmaxes. A single MCMC
-    state at weight 1 is the trivial case: that state's own metrics.
-    """
     states = list(states)
     if not states:
         raise ValueError("no states to evaluate")

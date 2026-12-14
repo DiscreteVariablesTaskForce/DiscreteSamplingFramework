@@ -6,13 +6,8 @@ from discretesampling.domain.incremental_decision_tree.proposals.base import (
     IncrementalTreeProposalBase)
 
 
+# Metropolis-Hastings: one move in a random subtree
 class IncrementalTreeProposal(IncrementalTreeProposalBase):
-    """
-    The Metropolis-Hastings proposal for the incremental decision tree domain.
-    Draw a subtree, draw a move inside it, apply it,
-    and return the new tree and the log proposal correction.
-    """
-
     def sample(self, x, rng=RNG(), target=None):
         return self._timed(self._sample, x, rng)
 
@@ -28,12 +23,10 @@ class IncrementalTreeProposal(IncrementalTreeProposalBase):
         prop_correction, prop_move = evaluate_subtree_move(
             x, ctx, move, node, ctx.leaf_idx[node] if move == "grow" else None, rng)
         if prop_correction <= BARRED:
-            # An invalid split, or a reverse path barred at max_tree_size.
+            # invalid split or impossible reverse move
             return self._stay(x, 'n_barred')
 
         self.n_inner_moves += 1
-        # forward = 0, reverse = the whole q ratio: the two halves only have to
-        # differ by log q(x' -> x) - log q(x -> x'), and putting it all on one
-        # side keeps the arithmetic identical to the subsampled proposals'.
+        # the whole q ratio is put in the reverse term
         return self._finish(x, ctx, move, prop_move, subtree_root,
                             0.0, prop_correction)

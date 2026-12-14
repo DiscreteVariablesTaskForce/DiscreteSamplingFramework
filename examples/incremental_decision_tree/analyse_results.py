@@ -1,52 +1,3 @@
-"""
-Compare the samplers of one or more runs at equal row-read budgets: the
-analysis behind Chapters 3 (MCMC) and 4 (SMC).
-
-    python examples/incremental_decision_tree/analyse_results.py \
-        --run-ids ch34 hints_2x4 --reference reference
-    python examples/incremental_decision_tree/analyse_results.py --run-ids ch3_budget
-
-Run it from the repo root once evaluate_results.py has written the
-*_metrics.npz files. Under --out (default Results/analysis) it writes
-
-    tables/<dataset>_mcmc.{csv,tex}         every MCMC sampler over its own run
-    tables/<dataset>_mcmc_budget.{csv,tex}  every MCMC sampler at one common budget
-    tables/<dataset>_smc.{csv,tex}
-    tables/<dataset>_moves.{csv,tex}        what became of the moves proposed
-    tables/<dataset>_reference.csv          the reference chains, one row each
-    figures/<dataset>_*.pdf
-    cache/<run-id>/<stem>.pkl               what was read off each .h5, so a
-                                            rerun takes seconds
-
-Cost is counted in row reads (problem.row_reads), in place of Chapter 2's full
-evaluations: scoring a tree is cheap, and reading rows is what a sampler pays
-for. The measures follow Chapter 2's definitions with that substitution:
-
-  log posterior   The runs store trees, not their scores, so each stored tree's
-                  log posterior is recomputed here from its splits and leaf
-                  counts: the same sum IncrementalTreeTarget.eval makes.
-  level           The lowest final-quarter mean log posterior among the
-                  reference chains: a level every long MH chain had passed by
-                  the end of its run.
-  burn-in         The row reads a chain uses before its log posterior first
-                  reaches the level. A chain that never does is censored, and
-                  the table says how many reached it.
-  second half     The records after half of a run's row reads, over which the
-                  mixing, R-hat and prediction measures are taken.
-  IACT            1 + 2 sum_{k<=M} rho(k), with Sokal's adaptive window, the
-                  smallest M >= 5 tau, computed on the stored records and
-                  converted to iterations by the iterations per record. inf
-                  when the window never closes, i.e. the run is too short to
-                  measure it.
-  reads per independent state
-                  The second half's row reads divided by its effective sample
-                  size, iterations / IACT.
-  R-hat           sqrt((W + B) / W) over the chains' second halves, W the mean
-                  within-chain variance and B the variance of the chain means.
-
-The reference chains share their seeds with the MH chains of the main run, so
-they are those chains continued, not independent of them.
-"""
 import argparse
 import hashlib
 import os
@@ -70,25 +21,21 @@ from results_io import (LEGACY_INIT_TREE_SIZE, PROPOSALS, available_cpus,  # noq
                         metrics_filename, read_run_config)
 from sampler_diagnostics import DEFAULT_CFG, load_data  # noqa: E402
 
-# Bump when a summary changes shape, so stale caches are rebuilt.
+# increase this when the format of a summary changes
 CACHE_VERSION = 2
 
-# The names proposals are shown under, and their colours. Colour follows the
-# proposal (and HINTS' shape), never its position in a plot; the long MH
-# reference is drawn in muted ink as the baseline every panel shares.
+# names and colours of the proposals
 PROPOSAL_NAMES = {"MH": "MH", "DA": "DA", "FlatHINTS": "Flat HINTS", "HINTS": "HINTS"}
 COLOURS = {"HINTS": "#2a78d6", "Flat HINTS": "#eb6834", "DA": "#1baf7a",
            "MH": "#52514e", "MH (reference)": "#52514e"}
-# Non-binary HINTS hierarchies by their number of levels below the top: one,
-# two, three or more. Checked with the colours above.
+# colours of the HINTS hierarchies that are not binary, by number of levels
 SHAPE_COLOURS = {1: "#6a4ce2", 2: "#eda100", 3: "#e24d8b"}
 GRID_INK = "#d9d8d4"
-# Figure titles; --no-titles drops them for figures captioned elsewhere.
+# turned off by --no-titles
 SHOW_TITLES = True
 MUTED_INK = "#898781"
 
-# The move-log fates (plot_diagnostics.FATES) grouped the way the tables
-# report them.
+# groups of move fates used in the tables
 FATE_GROUPS = {
     "accepted": ACCEPTED_FATES,
     "screened out": (3, 4),
@@ -99,10 +46,6 @@ STAY_FATE = 7
 assert len(FATES) == 8
 
 
-# --------------------------------------------------------------------------- #
-# what was run
-# --------------------------------------------------------------------------- #
-
 @dataclass
 class Experiment:
     run_id: str
@@ -110,13 +53,13 @@ class Experiment:
     sampler: str
     proposal: str
     ss_prop: float
-    shape: str | None           # Chapter 2's [m_0,m_1,...], HINTS only
+    shape: str | None           # [m_0,m_1,...], HINTS only
     reference: bool
     path: str
     metrics_path: str
     store_every: int
     lam: float
-    separate: bool = False      # the reference comes from a run of its own
+    separate: bool = False      # from the reference run
     runs: list = field(default_factory=list, repr=False)
     metrics: dict = field(default_factory=dict, repr=False)
 
@@ -137,9 +80,7 @@ class Experiment:
     def colour(self):
         if self.label in COLOURS:
             return COLOURS[self.label]
-        # A non-binary HINTS hierarchy is coloured by its number of levels
-        # below the top. Comparing many hierarchies at one ss_prop needs a
-        # figure of its own; this only keeps the standard ones readable.
+        # coloured by number of levels
         depth = self.shape.count(",")
         return SHAPE_COLOURS[min(depth, max(SHAPE_COLOURS))]
 
@@ -149,16 +90,10 @@ class Experiment:
 
 
 def hierarchy_label(hierarchy):
-    """A hierarchy in Chapter 2's notation [m_0, m_1, ...]: m_0 blocks at each
-    unit vertex, then the branch factor of each level above it, so [1,8] is
-    eight unit vertices under the top vertex with no intermediate levels."""
     return "[" + ",".join(str(int(m)) for m in hierarchy) + "]"
 
 
 def entry_hierarchy(entry):
-    """A HINTS config entry's hierarchy, [m_0, m_1, ...]: given as such, or as
-    levels of one branch factor over unit vertices of one block; None when
-    the entry leaves the shape to HINTS."""
     if "hierarchy" in entry:
         return hierarchy_label(entry["hierarchy"])
     if "levels" in entry:
@@ -167,7 +102,6 @@ def entry_hierarchy(entry):
 
 
 def binary_shape(ss_prop):
-    """The default HINTS hierarchy at ss_prop: binary levels down to blocks of it."""
     return hierarchy_label([1] + [2] * int(round(np.log2(1 / ss_prop))))
 
 
@@ -176,8 +110,6 @@ def _as_list(value):
 
 
 def discover(results_root, run_ids, reference=None):
-    """Every (sampler, proposal) file the runs' config.json files list, the
-    reference run's included when one is named."""
     out = []
     for run_id in [*run_ids, *([reference] if reference else [])]:
         results_dir = os.path.join(results_root, run_id)
@@ -206,17 +138,10 @@ def discover(results_root, run_ids, reference=None):
     return sorted(out, key=Experiment.sort_key)
 
 
-# --------------------------------------------------------------------------- #
-# the stored trees' log posteriors
-# --------------------------------------------------------------------------- #
-
 _PRIORS = {}
 
 
 def split_priors(dataset):
-    """(lp_vals, lp_feats) of the problem the dataset's runs were sampled on:
-    IncrementalTreeProblem's uniform feature and threshold priors, over the
-    training split's ranges."""
     if dataset not in _PRIORS:
         X_train = load_data(dataset)[0]
         lp_vals = -np.log(X_train.max(axis=0).astype(np.float64)
@@ -226,24 +151,12 @@ def split_priors(dataset):
 
 
 def segment_sums(values, lengths):
-    """Sums of consecutive segments of `values`, of the given lengths (0 allowed)."""
     total = np.concatenate([[0.0], np.cumsum(values, dtype=np.float64)])
     end = np.cumsum(lengths)
     return total[end] - total[end - lengths]
 
 
 def stored_states(run, lam, lp_vals, lp_feats):
-    """
-    One entry per tree a run stored: its log posterior, node count, root
-    feature (-1 for a stump) and threshold, and a key that two stored trees
-    share exactly when they are the same tree.
-
-    The log posterior is IncrementalTreeTarget.eval's sum: the Poisson prior on
-    the node count, less the log Catalan number of the leaf count, the uniform
-    feature and threshold priors of every split, and the Dirichlet-multinomial
-    likelihood of every leaf's counts. A stored tree is a state a sampler held,
-    so it is always valid and the out-of-support value never arises.
-    """
     nodes = np.asarray(run["state_tree_lengths"], dtype=np.int64)
     leaves = np.asarray(run["state_leaf_lengths"], dtype=np.int64)
     empty_i, empty_f = np.zeros(0, np.int64), np.zeros(0, np.float64)
@@ -269,8 +182,7 @@ def stored_states(run, lam, lp_vals, lp_feats):
     root_feat[owner[root]] = feat[root]
     root_thr[owner[root]] = thr[root]
 
-    # A tree is its set of (threshold, feature) splits: thresholds are drawn
-    # from a continuous range, so two different trees never share them all.
+    # a tree is identified by its set of (threshold, feature) splits
     starts = np.concatenate([[0], np.cumsum(nodes)])
     keys = np.empty(len(nodes), dtype=np.int64)
     for s in range(len(nodes)):
@@ -282,22 +194,12 @@ def stored_states(run, lam, lp_vals, lp_feats):
     return log_prior + log_lik, nodes, root_feat, root_thr, keys
 
 
-# --------------------------------------------------------------------------- #
-# reading a file down to what the analysis needs
-# --------------------------------------------------------------------------- #
-
 def _counters(run):
     return {k: float(v) for k, v in run.items()
             if (k.startswith("prop_") or k.startswith("target_")) and np.ndim(v) == 0}
 
 
 def summarise_mcmc_run(run, lam, lp_vals, lp_feats):
-    """
-    One chain, read down to its records. A run given a budget of row reads
-    keeps its columns at its records only, alongside an `iteration` column and
-    run-level counts; a run set by iterations keeps them every iteration, and
-    its counts of full evaluations are worked out from those.
-    """
     lp, nodes, root_feat, root_thr, keys = stored_states(run, lam, lp_vals, lp_feats)
     slot = np.asarray(run["state_index"])[:, 0]
     it = np.asarray(run["state_iters"], dtype=np.int64)
@@ -336,9 +238,7 @@ def summarise_smc_run(run, lam, lp_vals, lp_feats):
     return dict(
         steps=len(reads), particles=slots.shape[1], total_reads=int(reads[-1]),
         seconds=float(run["cumulative_time"][-1]),
-        # ess[t] is the ESS the weights had at the start of step t, before
-        # any resampling: ess[0] is the prior start's, ess[t > 0] what step
-        # t - 1's moves left.
+        # ess[t] is the ESS at the start of step t, before resampling
         ess=np.asarray(run["ess"], dtype=np.float64),
         resampled=np.asarray(run["resampled"], dtype=bool), reads=reads,
         rec_it=it, rec_reads=reads[it],
@@ -361,7 +261,6 @@ def _stamp(experiment):
 
 
 def summarise_file(job):
-    """Read one .h5 into its per-run summaries, through the cache."""
     experiment, cache_root, refresh = job
     cache = _cache_path(cache_root, experiment)
     stamp = _stamp(experiment)
@@ -386,9 +285,6 @@ def summarise_file(job):
 
 
 def load_metrics(experiment, keys=("test_log_loss", "test_accuracy")):
-    """{metric: [one array per run, over that run's records]} off the
-    experiment's _metrics.npz, checked to line up with the stored records; {}
-    if it has not been evaluated."""
     if not os.path.exists(experiment.metrics_path):
         print(f"[warning] {experiment.metrics_path} missing: run evaluate_results.py; "
               f"prediction measures left blank for {experiment.label} {experiment.ss_label}")
@@ -399,10 +295,7 @@ def load_metrics(experiment, keys=("test_log_loss", "test_accuracy")):
                              f"{int(saved['stride'])}; this analysis needs every record")
         iterations = saved["iterations"]
         lengths = [len(r["rec_it"]) for r in experiment.runs]
-        # A run with a budget records at the same row reads in every chain,
-        # but at different iterations, so only the record count can be checked;
-        # a chain that hit its iteration cap first holds fewer records, and
-        # its metrics are padded with nan to the longest chain's.
+        # runs with a budget can have different numbers of records
         lines_up = (len(iterations) == max(lengths)
                     if experiment.runs[0].get("budget") else
                     np.array_equal(iterations, experiment.runs[0]["rec_it"]))
@@ -416,16 +309,8 @@ def load_metrics(experiment, keys=("test_log_loss", "test_accuracy")):
                 for k in keys if k in saved.files}
 
 
-# --------------------------------------------------------------------------- #
-# measures
-# --------------------------------------------------------------------------- #
-
+# integrated autocorrelation time, with Sokal's window
 def iact(x):
-    """
-    Integrated autocorrelation time of one series, in its own steps, with
-    Sokal's adaptive window: 1 + 2 sum_{k=1}^{M} rho(k) at the smallest M with
-    M >= 5 tau. nan for a constant series, inf when the window never closes.
-    """
     x = np.asarray(x, dtype=np.float64)
     n = len(x)
     if n < 4 or np.ptp(x) == 0:
@@ -440,7 +325,6 @@ def iact(x):
 
 
 def rhat(series):
-    """sqrt((W + B) / W) over the given chains; nan if every chain is constant."""
     series = [np.asarray(s, dtype=np.float64) for s in series if len(s) > 1]
     if len(series) < 2:
         return np.nan
@@ -449,22 +333,21 @@ def rhat(series):
     return float(np.sqrt((W + B) / W)) if W > 0 else np.nan
 
 
+# records after half of the row reads
 def second_half(run):
-    """Mask of a run's records after half of its row reads."""
     return run["rec_reads"] >= run["total_reads"] / 2
 
 
+# value at a row read budget, nan if the run stopped before it
 def value_at(reads, values, budget):
-    """A run's value at a row-read budget: its last record at or below it; nan
-    if the run stopped short of the budget or had no record by then."""
     if budget > reads[-1]:
         return np.nan
     j = np.searchsorted(reads, budget, side="right") - 1
     return values[j] if j >= 0 else np.nan
 
 
+# row reads before the log posterior reaches level, inf if never
 def reads_to_reach(run, level):
-    """Row reads before a chain's log posterior first reaches `level`; inf if never."""
     hit = np.flatnonzero(run["rec_lp"] >= level)
     return float(run["rec_reads"][hit[0]]) if len(hit) else np.inf
 
@@ -475,21 +358,15 @@ def nanmedian(values):
     return float(np.median(values)) if len(values) else np.nan
 
 
+# lowest final mean log posterior of the reference chains
 def reference_level(reference):
-    """The lowest final-quarter mean log posterior over the reference chains."""
     means = [r["rec_lp"][r["rec_reads"] >= 0.75 * r["total_reads"]].mean()
              for r in reference.runs]
     return float(min(means)), means
 
 
+# IACT, ESS and row reads per independent state, over the second half of a chain
 def mixing(experiment, run_index, values):
-    """
-    (IACT in iterations, ESS, reads per independent state) of one chain's
-    second half of `values`. The IACT is taken over the records, whether they
-    are evenly spaced in iterations or in row reads, so the effective sample
-    size is the records over it; it is converted to iterations by the
-    iterations per record over the half.
-    """
     run = experiment.runs[run_index]
     half = np.flatnonzero(second_half(run))
     tau_records = iact(values[half])
@@ -536,8 +413,6 @@ def mcmc_row(experiment, level, reference):
 
 
 def budget_row(experiment, budget, level):
-    """One MCMC sampler at a common row-read budget: where its chains are at
-    it, and their prediction and exploration over its second half."""
     runs = experiment.runs
     out = dict(sampler=experiment.label, ss=experiment.ss_label, budget=budget)
     out["log_post"] = nanmedian([value_at(r["rec_reads"], r["rec_lp"], budget) for r in runs])
@@ -557,9 +432,8 @@ def budget_row(experiment, budget, level):
     return out
 
 
+# powers of ten of row reads that enough chains reach
 def common_budgets(experiments):
-    """The powers of ten of row reads that at least half the chains of at
-    least two samplers reach: the budgets the samplers are compared at."""
     totals = [np.median([r["total_reads"] for r in e.runs]) for e in experiments]
     lo = int(np.ceil(np.log10(min(totals))))
     hi = int(np.floor(np.log10(max(totals))))
@@ -612,10 +486,6 @@ def moves_row(experiment):
     return out
 
 
-# --------------------------------------------------------------------------- #
-# tables
-# --------------------------------------------------------------------------- #
-
 def fmt_sci(x):
     if not np.isfinite(x):
         return "--" if np.isnan(x) else r"$\infty$"
@@ -647,8 +517,6 @@ def fmt_signed(digits):
 
 
 def write_table(path, rows, columns, caption):
-    """rows as CSV (raw values, every key) and as a booktabs LaTeX table of
-    `columns`, [(key, header, formatter)]."""
     if not rows:
         return
     keys = list(dict.fromkeys(k for row in rows for k in row))
@@ -730,10 +598,6 @@ MOVES_COLUMNS = [
 ]
 
 
-# --------------------------------------------------------------------------- #
-# figures
-# --------------------------------------------------------------------------- #
-
 def style(plt):
     plt.rcParams.update({
         "font.size": 9, "axes.titlesize": 9, "axes.labelsize": 9,
@@ -745,10 +609,8 @@ def style(plt):
     })
 
 
+# median and quartiles of the runs' y at each x
 def curve_on_grid(runs, x_key, y_key, grid):
-    """(median, lower quartile, upper quartile) of the runs' y at each grid x,
-    each run holding its last record's value; nan where under half the runs
-    reach that x."""
     at = np.array([[value_at(r[x_key], r[y_key], g) for g in grid] for r in runs])
     present = (~np.isnan(at)).sum(axis=0)
     with np.errstate(all="ignore"), warnings.catch_warnings():
@@ -759,14 +621,11 @@ def curve_on_grid(runs, x_key, y_key, grid):
 
 
 def read_grid(experiments, key="rec_reads", decades=4):
-    """A log grid of row reads over the last `decades` decades before the
-    longest run's end: before that every run is still at its prior start."""
     hi = max(r[key][-1] for e in experiments for r in e.runs)
     return np.geomspace(hi / 10.0 ** decades, hi, 300)
 
 
 def panels_by_ss(experiments):
-    """{ss_prop: experiments} over the subsampling proposals' fractions."""
     out = {}
     for e in experiments:
         if e.proposal != "MH":
@@ -785,7 +644,6 @@ def _panel_axes(plt, n, width=3.4, height=2.5):
 
 
 def _finish(plt, fig, axes, cols, path, title, handles=None):
-    """One legend for the whole figure, below the panels, then save."""
     if handles is None:
         handles = {}
         for ax in axes:
@@ -805,16 +663,12 @@ def _ss_title(ax, ss):
 
 
 def chain_count(experiments):
-    """How many chains the experiments hold, for captions: "64", or "16 to 64"."""
     counts = sorted({len(e.runs) for e in experiments})
     return str(counts[0]) if len(counts) == 1 else f"{counts[0]} to {counts[-1]}"
 
 
 def plot_progress(plt, path, dataset, experiments, reference, y_key, ylabel, level=None,
                   ref_values=None, metrics_key=None, ref_value=None):
-    """Median and interquartile range over the chains of a per-record value
-    against row reads, one panel per subsample fraction, with the reference MH
-    chains in every panel."""
     panels = panels_by_ss(experiments)
     if not panels:
         return
@@ -837,8 +691,7 @@ def plot_progress(plt, path, dataset, experiments, reference, y_key, ylabel, lev
         ax.set_xscale("log")
         _ss_title(ax, ss)
     if level is not None and ref_values:
-        # Down to three times the reference chains' spread below the level:
-        # the approach to it, not the climb from the prior.
+        # start from three times the spread of the reference chains
         spread = max(ref_values) - level
         axes[0].set_ylim(bottom=level - 3 * spread)
     for i, ax in enumerate(axes):
@@ -856,9 +709,6 @@ SS_MARKERS = {4: "o", 8: "s", 16: "^", 32: "D"}
 
 
 def plot_mixing(plt, path, dataset, rows_by_experiment):
-    """Mixing against cost: IACT of the log posterior per iteration against row
-    reads per iteration, colour the proposal and marker the subsample, with
-    grey lines of equal reads per independent state."""
     from matplotlib.lines import Line2D
 
     fig, ax = plt.subplots(figsize=(4.8, 3.6))
@@ -904,12 +754,6 @@ def plot_mixing(plt, path, dataset, rows_by_experiment):
 
 
 def plot_smc_ess(plt, path, dataset, experiments, window=20):
-    """
-    Median over runs of ESS / N against the row reads a run has used, as a
-    running mean over `window` steps, one panel per subsample fraction. Row
-    reads rather than steps, so runs that take different numbers of steps to
-    reach a budget line up, and samplers are compared at equal cost.
-    """
     panels = panels_by_ss(experiments)
     mh = [e for e in experiments if e.proposal == "MH"]
     if not panels:
@@ -942,8 +786,6 @@ def plot_smc_ess(plt, path, dataset, experiments, window=20):
 
 
 def plot_smc_vs_mcmc(plt, path, dataset, mcmc, smc, reference):
-    """Log posterior against row reads per run: an MCMC chain (solid) and a
-    whole SMC run of N particles (dashed, the weighted mean), at equal cost."""
     from matplotlib.lines import Line2D
 
     panels = panels_by_ss(mcmc)
@@ -979,15 +821,10 @@ def plot_smc_vs_mcmc(plt, path, dataset, mcmc, smc, reference):
             f"at equal row reads", handles=handles)
 
 
-# --------------------------------------------------------------------------- #
-# driving it
-# --------------------------------------------------------------------------- #
-
 def analyse_dataset(dataset, experiments, out, plt):
     references = [e for e in experiments if e.reference and e.sampler == "mcmc"]
     if not references:
-        # No reference run named: the runs' own MH chains are the reference,
-        # as they are when every sampler is run to the same budget.
+        # without a reference run, use the runs' own MH chains
         references = [e for e in experiments if e.sampler == "mcmc" and e.proposal == "MH"]
         for e in references:
             e.reference = True
@@ -1078,11 +915,10 @@ def _print_rows(title, rows, keys):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(description="Compare the samplers of one or more runs in tables and figures.")
     p.add_argument("--results-root", default="Results")
     p.add_argument("--run-ids", nargs="+", required=True,
-                   help="the runs to compare, e.g. ch34 hints_2x4")
+                   help="the runs to compare, e.g. my_sweep my_other_sweep")
     p.add_argument("--reference", default=None,
                    help="a run holding longer MH reference chains (default: "
                         "the MH chains of --run-ids, as for runs to equal budgets)")
